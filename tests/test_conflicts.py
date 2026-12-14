@@ -263,19 +263,25 @@ class TestConflictRenameRemote:
         # First upload
         run_kosmokopy(src=tmp_src, dst="{}:{}".format(host, rdir))
 
+        # Change one file; the unchanged ones are identical at the destination
+        (tmp_src / "hello.txt").write_text("CHANGED\n")
+
         # Second upload with rename
         result = run_kosmokopy(
             src=tmp_src, dst="{}:{}".format(host, rdir), conflict="rename",
         )
         assert result["status"] == "finished"
-        assert result["copied"] == 6
+        assert result["copied"] == 1
+        assert len(result["skipped"]) == 5
+        assert all(s.endswith(": identical at destination") for s in result["skipped"])
         assert result["errors"] == []
 
-        # Both original and renamed files should exist
+        # The original stays and the changed file is saved beside it
         files = remote_ls(host, rdir)
-        names = {Path(f).name for f in files}
-        assert "hello.txt" in names
-        assert "hello_1.txt" in names
+        by_name = {Path(f).name: f for f in files}
+        assert "hello.txt" in by_name
+        assert "hello_1.txt" in by_name
+        assert sha256_remote(host, by_name["hello_1.txt"]) == sha256_of_file(tmp_src / "hello.txt")
 
 
 # ═══════════════════════════════════════════════════════════════════════
@@ -335,16 +341,22 @@ class TestConflictRenameRemoteRsync:
         # First upload via rsync
         run_kosmokopy(src=tmp_src, dst="{}:{}".format(host, rdir), method="rsync")
 
+        # Change one file; the unchanged ones are identical at the destination
+        (tmp_src / "hello.txt").write_text("CHANGED\n")
+
         # Second upload with rename via rsync
         result = run_kosmokopy(
             src=tmp_src, dst="{}:{}".format(host, rdir), conflict="rename", method="rsync",
         )
         assert result["status"] == "finished"
-        assert result["copied"] == 6
+        assert result["copied"] == 1
+        assert len(result["skipped"]) == 5
+        assert all(s.endswith(": identical at destination") for s in result["skipped"])
         assert result["errors"] == []
 
-        # Both original and renamed files should exist
+        # The original stays and the changed file is saved beside it
         files = remote_ls(host, rdir)
-        names = {Path(f).name for f in files}
-        assert "hello.txt" in names
-        assert "hello_1.txt" in names
+        by_name = {Path(f).name: f for f in files}
+        assert "hello.txt" in by_name
+        assert "hello_1.txt" in by_name
+        assert sha256_remote(host, by_name["hello_1.txt"]) == sha256_of_file(tmp_src / "hello.txt")

@@ -1,77 +1,81 @@
 # Kosmokopy
 
-This is a file copier and mover app for **MacOS** and **Linux**, with filtering, integrity verification, and SSH remote transfer support.
+This is a file copier and mover app for **macOS** and **Linux**, with filtering, integrity verification, and SSH remote transfer support.
 
-**IMPORTANT**: This is an **ALPHA VERSION**. It has been tested (manually; through the provided test suite; and in 'production' on my own systems), but file corruption cannot be guaranteed not to happen, and your data may be completely destroyed. **TEST AT YOUR OWN RISK!**.
+**IMPORTANT**: This is an **ALPHA VERSION**. It has been tested (manually; through the provided test suite; and in 'production' on my own systems), but I cannot guarantee that files will not be corrupted, and your data may be completely destroyed. **TEST AT YOUR OWN RISK!**
 
-The code in this application is written and maintained using the Claude Opus LLM, managed and overseen by [Dan Bright](mailto:dan@danbright.uk). The app is written in Rust and is GTK4 based.
+The code in this application is written and maintained using the Claude Opus LLM, managed and overseen by [Dan Bright](mailto:dan@danbright.uk). The app is written in Rust and built on GTK4.
 
-![Rust](https://img.shields.io/badge/Rust-2021-orange) ![GTK4](https://img.shields.io/badge/GTK4-0.9-blue)
+![Rust](https://img.shields.io/badge/Rust-2021-orange) ![GTK](https://img.shields.io/badge/GTK-4.10%2B-blue)
 
 ## Screenshot
 
-![1771616159008](image/README/1771616159008.png)
+![Kosmokopy window](image/README/1771616159008.png)
 
 ## Features
 
 ### Source Selection
 
-- **Source entry field** — type a local path or `host:/remote/path` directly into the source field
-- **Browse Folder** — opens a folder picker; the selected path fills the source field
-- **Browse Files** — opens a file picker for individual files; the selected file path(s) fill the source field
-- **Browse Remote** — opens an interactive SSH file browser for selecting remote source files or destination directories (see below)
-- Typed paths are auto-detected: `host:/path` is treated as a remote source, plain paths as local directories or files
+- **Source entry field**: type a local path or `host:/remote/path` directly into the source field
+- **Browse Folder**: opens a folder picker; the selected path fills the source field
+- **Browse Files**: opens a file picker for individual files; the selected file paths fill the source field
+- **Browse Remote**: opens an SSH file browser for choosing remote source files or a remote destination directory (see below)
+- Typed paths are detected automatically: `host:/path` is treated as remote, and plain paths as local directories or files
 
 ### Remote File Browser
 
-The **Browse Remote** buttons (available on both source and destination rows) open a dialog that lets you visually navigate directories on a remote SSH host:
+The **Browse Remote** buttons (on both the source and destination rows) open a dialog for browsing directories on a remote SSH host:
 
-- **Host field** — enter an SSH host (e.g. `user@hostname` or a `~/.ssh/config` alias) and click **Connect**
-- **Directory listing** — folders and files on the remote host are displayed in a scrollable list; double-click a folder to navigate into it
-- **Path bar** — shows the current remote path; type a path and click **Go** to jump directly, or click **↑ Up** to go to the parent directory
-- **Home directory** — the browser starts at the SSH user's home directory (`~`) rather than the filesystem root, so you can browse immediately without needing root-level permissions
-- **Selection** — click a file or folder to select it, then click **Select** to fill in the source or destination field with `host:/selected/path`
-- For destination browsing, directories are pre-selected (since the destination is always a folder)
-- Uses SSH connection multiplexing for fast, responsive navigation
+- **Host field**: enter an SSH host (e.g. `user@hostname` or a `~/.ssh/config` alias) and click **Connect**
+- **Directory listing**: the folders and files on the remote host are shown in a scrollable list; double-click a folder to open it
+- **Path bar**: shows the current remote path; type a path and click **Go** to jump to it, or click **Up** to go to the parent directory
+- **Home directory**: the browser starts at the SSH user's home directory (`~`) rather than the filesystem root, so you can browse straight away without root permissions
+- **Selection**: click a file or folder, then click **Select** to fill the source or destination field with `host:/selected/path`
+- When choosing a destination, files are listed and can be browsed as usual, but only a directory can be selected as the destination
+- SSH connection multiplexing keeps navigation fast
 
 ### Transfer Modes
 
-- **Copy** — duplicate files to the destination
-- **Move** — transfer files to the destination and remove the original
-- **Files Only** — flatten all files into the destination directory (no subdirectories)
-- **Folders and Files** — preserve the original directory structure at the destination
+- **Copy**: duplicate files to the destination
+- **Move**: transfer files to the destination and remove the original
+- **Files Only**: flatten all files into the destination directory (no subdirectories)
+- **Folders and Files**: preserve the original directory structure at the destination
 
 ### Transfer Method
 
-- **Standard (cp/scp)** — uses built-in Rust file copy for local transfers and `scp` for remote transfers (default)
-- **rsync** — uses `rsync` for both local and remote transfers, providing:
-  - **Resumable transfers** — interrupted large file copies can be picked up where they left off
-  - **Delta transfers** — when overwriting, only changed blocks are written
-  - **Checksum verification** — rsync verifies integrity during transfer with `--checksum`
+- **Standard (cp/scp)**: uses Rust's built-in file copy for local transfers and `scp` for remote transfers (default)
+- **rsync**: uses `rsync` for both local and remote transfers, providing:
+  - **Resumable transfers** (optional): tick "Resume interrupted transfers" (or use `--resume` on the command line) and rsync keeps a partly copied file in a `.rsync-partial` folder beside its destination, so that the next run sends only the rest; rsync deletes the partial file once the file is complete. This saves the most time over the network
+  - **Delta transfers**: when a file is overwritten across the network, rsync sends only the parts that have changed
+  - **Checksums**: rsync checks every file it writes against the source, and `--checksum` makes it compare existing files by content rather than by size and date
   - For remote transfers, rsync uses SSH connection multiplexing for performance
+
+Resuming needs an rsync that can keep and reuse partly copied files on every machine in the run. Before the first file, Kosmokopy tests this by giving rsync a partly copied test file to finish, on this machine and both ways with each remote host. If the test fails (for example, because one machine has an old rsync), the window says why, turns the "Resume interrupted transfers" box off, and asks whether to continue without resuming; the box can be used again once the source or destination is changed. On the command line, the run stops with an error before transferring anything.
+
+In remote to remote transfers, each file passes through a temporary folder on this machine; with resuming on, a file partly copied into that folder is also kept for the next run.
 
 ### Exclusions
 
-- **Exclude Directories** — pick directories to skip (all contents are excluded recursively)
-- **Exclude Files** — pick individual filenames to skip wherever they appear
-- **+ File Pattern** — manually enter a wildcard pattern to exclude matching filenames (e.g. `*.jpg`, `test_*`)
-- **+ Dir Pattern** — manually enter a wildcard pattern to exclude matching directory names (e.g. `tmp*`, `.git*`)
-- **Clear** — remove all exclusion rules
+- **Exclude Directories**: pick directories to skip (all contents are excluded recursively)
+- **Exclude Files**: pick individual filenames to skip wherever they appear
+- **+ File Pattern**: manually enter a wildcard pattern to exclude matching filenames (e.g. `*.jpg`, `test_*`)
+- **+ Dir Pattern**: manually enter a wildcard pattern to exclude matching directory names (e.g. `tmp*`, `.git*`)
+- **Clear**: remove all exclusion rules
 - Exclusions are displayed in a read-only scrollable list
 
 **Wildcard patterns** support `*` (matches zero or more characters) and `?` (matches exactly one character). Matching is case-insensitive and applies to the file or directory **name** only (not the full path). For example, `te*` will match a file named `test.jpg` regardless of where it sits in the directory tree, but will not match a file inside a directory called `test/`.
 
 ### Conflict Handling
 
-When a file already exists at the destination, Kosmokopy offers three strategies selected via the `--conflict` flag (CLI) or radio buttons (GUI):
+When a file already exists at the destination, Kosmokopy compares the two (byte by byte when both are on this machine, or by SHA-256 when either is on a remote host) and offers three choices, set under "If file already exists" in the window or with the `--conflict` flag on the command line. The rules are the same on every route:
 
-| Destination file  | Content         | Skip mode                         | Overwrite mode                | Rename mode                                  |
-| ----------------- | --------------- | --------------------------------- | ----------------------------- | -------------------------------------------- |
-| Doesn't exist     | —              | Copy/move normally                | Copy/move normally            | Copy/move normally                           |
-| Exists, identical | Same bytes      | Skip ("identical at destination") | Skip (identical)              | Skip (identical)                             |
-| Exists, different | Different bytes | Skip ("already exists")           | Overwrite with source version | Keep original, save source as `file_1.ext` |
+| Destination file               | Skip                                              | Overwrite                      | Auto-rename                                          |
+| ------------------------------ | ------------------------------------------------- | ------------------------------ | ---------------------------------------------------- |
+| Does not exist                 | Copy or move                                      | Copy or move                   | Copy or move                                         |
+| Exists, with the same content  | Skip ("identical at destination")                 | Skip (identical)               | Skip (identical)                                     |
+| Exists, with different content | Skip ("different version exists at destination") | Overwrite with the source file | Keep the existing file; save the source as `file_1.ext` |
 
-In **Move** mode, the source file is deleted after a successful transfer (or immediately if the destination is already identical). In **Rename** mode, the counter increments (`file_1.ext`, `file_2.ext`, …) until an unused name is found.
+In **Move** mode, the source file is deleted after a successful transfer, or straight away if an identical file is already at the destination. In **Auto-rename** mode, the number goes up (`file_1.ext`, `file_2.ext`, and so on) until an unused name is found.
 
 ### Integrity Verification
 
@@ -81,42 +85,42 @@ In **Move** mode, the source file is deleted after a successful transfer (or imm
 - If verification fails on copy, the bad copy is removed
 - If verification fails on move, the original is retained
 - Same-filesystem moves use `rename()` (instant pointer change, no data copied)
-- When using rsync locally, a byte-by-byte comparison is still performed after rsync's own checksum verification (defense in depth)
+- When using rsync locally, a byte-by-byte comparison is still performed after rsync's own checks (defence in depth)
 
 **Remote transfers (SCP and rsync):**
 
 - After each file transfer, a SHA-256 hash of the local file is compared against a SHA-256 hash computed on the remote host via SSH
-- If the hash comparison fails, the corrupt remote copy is removed and the original is retained
+- If the hash comparison fails, the corrupt copy is removed and the original is retained
 - Source files are **never** deleted during a move unless the hash verification passes
-- For rsync, this SHA-256 check is performed in addition to rsync's built-in `--checksum` verification
-- If connection to the remote host fails, the reason for failure, including status codes, is clearly displayed to the user
+- For rsync, this SHA-256 check is performed in addition to rsync's own checks
+- If the connection to the remote host fails, the reason, including any status codes, is shown to the user
 
 ### SSH Remote Transfers
 
 Transfer files to or from remote machines, or between two remote machines, using SSH config hosts:
 
-**Local → Remote:**
+**Local to remote:**
 
 - Type or browse a local source, then type `hostname:/remote/path` in the destination field (e.g. `ubuntu:/home/dan/backup`)
 
-**Remote → Local:**
+**Remote to local:**
 
 - Type `hostname:/remote/path` in the source field
 - Set a local destination folder
 
-**Remote → Remote:**
+**Remote to remote:**
 
 - Type `source_host:/path` in the source field
 - Type `dest_host:/path` in the destination field
-- Files are relayed through the local machine: downloaded from source, verified, uploaded to destination, verified again
-- The local machine acts as a secure intermediary — files are staged in a temporary directory that is cleaned up after transfer
+- Files are relayed through the local machine: downloaded from the source, verified, uploaded to the destination, and verified again
+- The local machine acts as a secure intermediary; files are staged in a temporary directory that is deleted after the transfer
 
 **Common remote features:**
 
 - Hostnames must match entries in `~/.ssh/config`
 - Uses SSH connection multiplexing for performance
 - Creates remote directories automatically
-- Remote conflict detection checks existing files before transfer (skip, overwrite, or rename), including files written earlier in the same run
+- Remote conflict detection checks existing files before transfer and compares them by SHA-256 (see Conflict Handling), including files written earlier in the same run
 - Post-transfer SHA-256 hash verification ensures data integrity
 - Source files are deleted only after hash verification passes (move mode)
 - Both Standard (scp) and rsync methods are supported for all remote transfer directions
@@ -124,12 +128,13 @@ Transfer files to or from remote machines, or between two remote machines, using
 ### Progress and Reporting
 
 - Real-time progress bar showing file count and current filename
-- **Cancel button** — gracefully stop a running transfer at the next file boundary; already-copied files are kept, the remaining files are skipped, and a summary is shown
+- **Cancel button**: gracefully stop a running transfer at the next file boundary; already-copied files are kept, the remaining files are skipped, and a summary is shown
 - In CLI mode, press **Ctrl+C** to cancel; the JSON output reports `"status":"cancelled"` with counts of files transferred before stopping
 - Completion dialog with summary of copied, skipped, and excluded files
-- Detailed skip reasons (identical, already exists, different version)
+- Detailed skip reasons (identical, different version)
 - Scrollable error list if any transfers fail
 - The completion dialog shows where the run's transfer log was written
+- After a move with Skip selected, the completion dialog notes how many files were not moved because a different file with the same name is already at the destination; their source files are kept
 
 ### Transfer Log
 
@@ -143,10 +148,11 @@ The log has one JSON object per line, and each line is written as soon as its ev
 
 | `event`         | When                          | What it records                                                                                                                                                                                                 |
 | --------------- | ----------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `run_started` | First line                    | Kosmokopy version, window or command line, machine and user, `source` (or `source_files` for individual files), `destination`, copy or move, method, mode, the "If file already exists" choice, space stripping, and the exclusion patterns |
+| `run_started` | First line                    | Kosmokopy version, window or command line, machine and user, `source` (or `source_files` for individual files), `destination`, copy or move, method, mode, the "If file already exists" choice, space stripping, `resume`, and the exclusion patterns |
+| `resume_unavailable` | Second line, only if resuming was chosen but rsync cannot do it | `reason`, and `continued` (whether the run went on without resuming) |
 | `excluded`    | Each excluded file or folder | `kind` (`file` or `folder`) and `path`; the files inside an excluded folder are not listed one by one                                                                                                     |
 | `file`        | Each source file              | `outcome` (`copied`, `moved`, `skipped` or `failed`), `source`, `destination` (the final path, after any `_1` renaming or space stripping), and where known `size`, `sha256`, `renamed_from`, `replaced_existing`, `note` and `reason` |
-| `run_ended`   | Last line                     | `status` (`finished`, `cancelled`, `error` or `interrupted`) and the totals; an `error` line also has a `message`                                                                                          |
+| `run_ended`   | Last line                     | `status` (`finished`, `cancelled`, `error` or `interrupted`) and the totals; an `error` line, or a run stopped because resuming was not available, also has a `message`                                                                                          |
 
 For example:
 
@@ -163,7 +169,7 @@ If the log file cannot be created, the run does not start and nothing is transfe
 ### Build Dependencies
 
 - Rust toolchain (edition 2021, Cargo 1.74+)
-- GTK4 development libraries (>= 4.10)
+- GTK4 development libraries (4.10 or later)
 - `pkg-config`
 
 #### Installing the Rust Toolchain
@@ -192,7 +198,7 @@ brew install gtk4
 
 #### Ubuntu / Debian (24.04+)
 
-GTK4 >= 4.10 is required. Ubuntu 24.04 LTS ships GTK4 4.14 and is the recommended build platform. Ubuntu 22.04 ships GTK4 4.6 which is too old.
+GTK 4.10 or later is required. Ubuntu 24.04 LTS ships GTK 4.14 and is the recommended build platform; Ubuntu 22.04 ships GTK 4.6, which is too old.
 
 ```bash
 sudo apt install libgtk-4-dev build-essential pkg-config
@@ -201,9 +207,9 @@ sudo apt install libgtk-4-dev build-essential pkg-config
 ### Runtime Dependencies
 
 - GTK4 runtime libraries
-- `ssh` and `scp` (only for remote transfers via Standard method — present on any system with SSH configured)
-- `rsync` (only when rsync transfer method is selected — commonly pre-installed on macOS and Linux)
-- `sha256sum` or `shasum` on the remote host (for remote transfer hash verification — present on virtually all Unix systems)
+- `ssh` for all remote transfers, and `scp` for remote transfers with the Standard method (both come with OpenSSH)
+- `rsync` when the rsync method is selected, on this machine and on any remote host involved (usually pre-installed on macOS and Linux)
+- `sha256sum` or `shasum` on the remote host, for hash verification (present on almost all Unix systems)
 
 ## Building
 
@@ -237,17 +243,17 @@ Creates a portable `target/appimage/Kosmokopy-<version>-x86_64.AppImage`.
 
 ## Usage
 
-1. **Select source** — choose one of:
+1. **Select source** in one of these ways:
    - Type a local path directly in the source field
    - Click "Browse Folder" to select a local directory (fills the source field)
    - Click "Browse Files" to pick individual local files
    - Click "Browse Remote" to visually browse and select files or folders on a remote SSH host
    - Type `host:/remote/path` in the source field for a remote source
-2. **Set destination** — browse for a local folder, type a local path, enter `host:/path` for a remote destination, or click "Browse Remote" to pick a remote directory interactively
-3. **Choose mode** — Copy or Move, Files Only or Folders and Files
-4. **Choose transfer method** — Standard (cp/scp) or rsync
-5. **Set exclusions** (optional) — use the picker buttons or type wildcard patterns (e.g. `*.log`, `tmp*`) and click "+ File Pattern" or "+ Dir Pattern"
-6. **Choose conflict handling** (optional) — select Skip (default), Overwrite, or Rename to control how filename collisions are resolved
+2. **Set destination**: browse for a local folder, type a local path, enter `host:/path` for a remote destination, or click "Browse Remote" to pick a remote directory interactively
+3. **Choose mode**: Copy or Move, Files Only or Folders and Files
+4. **Choose transfer method**: Standard (cp/scp) or rsync; with rsync, tick "Resume interrupted transfers" so that a later run can finish files that were only partly copied
+5. **Set exclusions** (optional): use the picker buttons or type wildcard patterns (e.g. `*.log`, `tmp*`) and click "+ File Pattern" or "+ Dir Pattern"
+6. **Choose conflict handling** (optional): select Skip (default), Overwrite, or Auto-rename to decide what happens when a file with the same name is already at the destination
 7. **Click Transfer**
 
 To see which version you are running, choose "About Kosmokopy" from the Kosmokopy menu in the menu bar (macOS) or from the menu button at the top right of the window (Linux), or run `kosmokopy --version`.
@@ -259,7 +265,7 @@ To see which version you are running, choose "About Kosmokopy" from the Kosmokop
 | Local folder/files | Local path      | Direct file copy/move with byte-by-byte verification                     |
 | Local folder/files | `host:/path`  | Upload via SCP or rsync with SHA-256 verification                        |
 | `host:/path`     | Local path      | Download via SCP or rsync with SHA-256 verification                      |
-| `host1:/path`    | `host2:/path` | Download to local temp → verify → upload to dest → verify → clean up |
+| `host1:/path`    | `host2:/path` | Download to a local temporary folder, verify, upload, verify again, then delete the temporary copy |
 
 ## Test Suite
 
@@ -270,18 +276,19 @@ Kosmokopy includes an external Python test suite that exercises the real Rust bi
 | Test file              | What it covers                                                                                                                                                                                                                                                                                                                                                                              |
 | ---------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `test_local.py`      | Local copy and move (standard + rsync), directory structure preservation, strip-spaces, destination auto-creation, single-file copy/move                                                                                                                                                                                                                                                    |
-| `test_conflicts.py`  | All three conflict modes — Skip, Overwrite, Rename — for both local and remote destinations, including the `_1`, `_2`, … auto-rename numbering scheme                                                                                                                                                                                                                                |
+| `test_conflicts.py`  | All three conflict modes (Skip, Overwrite, Rename) for both local and remote destinations, including the `_1`, `_2`, ... auto-rename numbering                                                                                                                                                                                                                                |
 | `test_exclusions.py` | Exact directory and file exclusions, wildcard directory and file exclusions (`*`, `?`), combined exclusion rules, case-insensitive matching                                                                                                                                                                                                                                             |
-| `test_integrity.py`  | Byte-by-byte identity after copy, SHA-256 hash verification, empty & large binary files, move-mode source deletion, rsync integrity,**plus 30 negative/corruption tests** — single-byte flip, appended byte, truncation, content replacement, file deletion, empty↔nonempty swap, nested corruption, remote corruption (append/truncate/replace/delete), and hash-helper self-tests |
-| `test_remote.py`     | Local→remote (SCP + rsync), remote→local (SCP + rsync), remote→remote relay (SCP + rsync), move-mode source deletion, conflict handling on remote, exclusions, strip-spaces, single-file remote upload/download, real source directory upload                                                                                                                                            |
-| `test_routes.py`     | Every behaviour below on all eight routes (local or remote source, local or remote destination, Standard or rsync): copy keeping folder structure, files-only mode, move, single-file source, second runs with Skip, Overwrite and Rename, two files with the same name in one files-only run, exclusions and their counts, and space stripping below the destination folder |
-| `test_logging.py`    | The transfer log on all eight routes: first and last lines, one line per file with its destination, size and SHA-256 checked against the real destination, excluded files and folders, moves, Skip/Rename/Overwrite, same-name clashes; plus failed files, an unusable log folder, one log per run, cancellation, unusual file names, and the default log folder |
+| `test_integrity.py`  | Byte-by-byte identity after copy, SHA-256 hash verification, empty and large binary files, move-mode source deletion, rsync integrity, **plus 30 negative/corruption tests**: single-byte flip, appended byte, truncation, content replacement, file deletion, empty and non-empty swaps, nested corruption, remote corruption (append/truncate/replace/delete), and hash-helper self-tests |
+| `test_remote.py`     | Local to remote (SCP + rsync), remote to local (SCP + rsync), remote to remote relay (SCP + rsync), move-mode source deletion, conflict handling on remote, exclusions, strip-spaces, single-file remote upload/download, real source directory upload                                                                                                                                            |
+| `test_routes.py`     | The following, on all eight routes (local or remote source, local or remote destination, Standard or rsync): copy keeping folder structure, files-only mode, move, single-file source, second runs with Skip, Overwrite and Rename, files already at the destination with the same or different content (including moves onto identical files), two files with the same name in one files-only run, exclusions and their counts, and space stripping below the destination folder |
+| `test_logging.py`    | The transfer log on all eight routes: first and last lines, one line per file with its destination, size and SHA-256 checked against the real destination, excluded files and folders, moves, Skip/Rename/Overwrite, identical files already there, same-name clashes; plus failed files, an unusable log folder, one log per run, cancellation, unusual file names, and the default log folder |
+| `test_resume.py`     | Resuming on the four rsync routes: a normal run leaves no partial files, a partly copied file is finished and removed, a partial file is left alone without `--resume`, an rsync that cannot resume stops the run before any file (and still copies without `--resume`), and `--resume` needs rsync |
 | `test_version.py`    | `kosmokopy --version` and the transfer log both report the version set in `Cargo.toml` |
-| `test_cancel.py`     | Graceful SIGINT cancellation — partial copy count, copied files intact, no errors, move-cancel preserves un-transferred sources, rsync cancel, cancel with exclusions, immediate cancel                                                                                                                                                                                                    |
+| `test_cancel.py`     | Graceful SIGINT cancellation: partial copy count, copied files intact, no errors, move-cancel preserves un-transferred sources, rsync cancel, cancel with exclusions, immediate cancel                                                                                                                                                                                                    |
 
 ### How It Works
 
-Every test invokes `kosmokopy --cli` (the headless mode) via Python's `subprocess` module. The Rust binary performs the actual file operation and prints a JSON result. Python then inspects the destination filesystem (or remote host via SSH) to verify correctness — file existence, SHA-256 hash match, source deletion (for moves), and correct error handling.
+Every test invokes `kosmokopy --cli` (the headless mode) via Python's `subprocess` module. The Rust binary performs the actual file operation and prints a JSON result. Python then inspects the destination filesystem (or the remote host via SSH) to check that files exist, SHA-256 hashes match, sources were deleted after moves, and errors were handled correctly.
 
 Remote tests use real SSH connections and are automatically **skipped** when the remote host environment variables are not set.
 
@@ -291,7 +298,7 @@ Rust unit tests in `src/main.rs` (run with `cargo test`) cover the parts that ar
 
 ### Negative / Corruption Tests
 
-The integrity test file includes 30 negative tests that prove the verification checks genuinely catch data corruption. The methodology is:
+The integrity test file includes 30 negative tests that prove the test suite's own checks catch data corruption, so a passing test can be trusted. The method is:
 
 1. **Copy files** using `kosmokopy --cli` (the real Rust binary performs the transfer)
 2. **Verify** the copy is intact (SHA-256 hash match, byte-identical comparison)
@@ -307,8 +314,8 @@ The integrity test file includes 30 negative tests that prove the verification c
 | **Truncation**            | Rewrite file with only the first half of its content            | Detects incomplete or truncated transfers           |
 | **Content replacement**   | Replace entire file contents with different text of same length | Detects wholesale content substitution              |
 | **File deletion**         | Remove the destination file entirely                            | Detects missing files                               |
-| **Empty → non-empty**    | Write data into a previously zero-byte file                     | Detects corruption of empty files                   |
-| **Non-empty → empty**    | Truncate a file to zero bytes                                   | Detects total data loss                             |
+| **Empty to non-empty**   | Write data into a previously zero-byte file                     | Detects corruption of empty files                   |
+| **Non-empty to empty**   | Truncate a file to zero bytes                                   | Detects total data loss                             |
 | **Nested corruption**     | Corrupt files 1 and 2 levels deep in subdirectories             | Proves checks work at any directory depth           |
 | **Pinpointed corruption** | Corrupt one file among many, verify the rest are still intact   | Proves corruption detection is per-file, not global |
 
@@ -316,24 +323,24 @@ The integrity test file includes 30 negative tests that prove the verification c
 
 Each corruption technique is tested after transfers using:
 
-- **Standard local copy** (9 tests) — single byte flip, append, truncate, replace, delete, empty↔nonempty swap, nested, deeply nested
-- **rsync local copy** (3 tests) — byte flip, truncation, content replacement
-- **Move mode** (2 tests) — corrupt after move, pinpoint one corrupted file among many
-- **Flat / files-only mode** (1 test) — corruption in flattened output
-- **Strip-spaces mode** (1 test) — corruption after space-stripping renames
-- **Remote upload** (5 tests) — append, truncate, replace, and delete the remote file via SSH; pinpoint one corrupted remote file
-- **Remote download** (3 tests) — corrupt, truncate, and delete the local copy; verify against still-intact remote
+- **Standard local copy** (9 tests): single byte flip, append, truncate, replace, delete, empty and non-empty swaps, nested, deeply nested
+- **rsync local copy** (3 tests): byte flip, truncation, content replacement
+- **Move mode** (2 tests): corrupt after move, pinpoint one corrupted file among many
+- **Flat / files-only mode** (1 test): corruption in flattened output
+- **Strip-spaces mode** (1 test): corruption after space-stripping renames
+- **Remote upload** (5 tests): append, truncate, replace, and delete the remote file via SSH; pinpoint one corrupted remote file
+- **Remote download** (3 tests): corrupt, truncate, and delete the local copy; verify against still-intact remote
 
 #### Hash helper self-tests (6 tests)
 
 The `sha256_of_file()` and `files_are_identical()` helpers are themselves validated:
 
-- Identical files → match
-- Different files → mismatch
-- Same size, different content → mismatch
-- One-byte difference → mismatch
-- Empty vs non-empty → mismatch
-- Both empty → match
+- Identical files: match
+- Different files: mismatch
+- Same size, different content: mismatch
+- One-byte difference: mismatch
+- Empty vs non-empty: mismatch
+- Both empty: match
 
 ### CLI Mode
 
@@ -347,15 +354,16 @@ kosmokopy --cli --src <dir> --dst <dir> [options]
 
 | Flag                                   | Description                                                  |
 | -------------------------------------- | ------------------------------------------------------------ |
-| `--src <path>`                       | Source directory                                             |
+| `--src <path>`                       | Source directory or file (local or `host:/path`)             |
 | `--dst <path>`                       | Destination directory (local or `host:/path`)              |
 | `--src-files <a,b,c>`                | Comma-separated list of individual source files              |
 | `--move`                             | Move instead of copy                                         |
-| `--conflict <skip\|overwrite\|rename>` | Conflict resolution strategy (default:`skip`)              |
+| `--conflict <skip\|overwrite\|rename>` | Conflict resolution strategy (default: `skip`)              |
 | `--strip-spaces`                     | Remove spaces from the names of the files and folders copied (the destination folder's own name is kept) |
-| `--mode <files\|folders>`             | Transfer mode (default:`folders`)                          |
-| `--method <standard\|rsync>`          | Transfer method (default:`standard`)                       |
+| `--mode <files\|folders>`             | Transfer mode (default: `folders`)                          |
+| `--method <standard\|rsync>`          | Transfer method (default: `standard`)                       |
 | `--exclude <pattern>`                | Exclusion pattern (repeatable)                               |
+| `--resume`                           | With `--method rsync`, keep partly copied files so that a later run can finish them; if rsync cannot do this, the run stops with an error before transferring anything |
 
 Output is a single JSON line:
 
@@ -393,11 +401,11 @@ cargo test
 Remote tests require SSH access to one or two hosts listed in `~/.ssh/config`. Set the following environment variables before running:
 
 ```bash
-# Single remote host (local↔remote tests)
+# Single remote host (tests between this machine and a remote host)
 export KOSMOKOPY_TEST_REMOTE_HOST="myserver"          # or "user@myserver"
 export KOSMOKOPY_TEST_REMOTE_PATH="/tmp/kosmokopy_test"
 
-# Second remote host (remote→remote relay tests)
+# Second remote host (remote to remote relay tests)
 export KOSMOKOPY_TEST_REMOTE_HOST2="otherserver"
 export KOSMOKOPY_TEST_REMOTE_PATH2="/tmp/kosmokopy_test2"
 
@@ -427,17 +435,17 @@ Add optional virus checking for files transferred from remote locations.
 
 ## Author
 
-**Dan Bright** — [dan@danbright.uk](mailto:dan@danbright.uk)
+**Dan Bright** ([dan@danbright.uk](mailto:dan@danbright.uk))
 
 The code in this application is written and maintained using the Claude Opus LLM, managed and overseen by Dan Bright.
 
-## License
+## Licence
 
 Copyright (C) 2026 Dan Bright
 
-This project is licensed under the **GNU General Public License v3.0** — see [LICENSE](LICENSE) for details.
+This project is licensed under the **GNU General Public License v3.0**; see [LICENSE](LICENSE) for details.
 
-All third-party dependency licenses (MIT, Apache-2.0, Unlicense) are bundled in [THIRD-PARTY-LICENSES.txt](THIRD-PARTY-LICENSES.txt).
+All third-party dependency licences (MIT, Apache-2.0, Unlicense) are bundled in [THIRD-PARTY-LICENSES.txt](THIRD-PARTY-LICENSES.txt).
 
 ## Changelog
 

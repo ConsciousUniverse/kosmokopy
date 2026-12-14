@@ -5,7 +5,7 @@
 // This code was primarily authored using artificial intelligence
 // (Claude Opus 4.6 model).
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -142,6 +142,8 @@ fn cli_output_json(status: &str, s: &RunSummary) -> i32 {
 ///   --move                       Move instead of copy
 ///   --conflict <skip|overwrite|rename>   Conflict mode (default: skip)
 ///   --strip-spaces               Remove spaces from filenames
+///   --resume                     Keep partly copied files so a later run can
+///                                finish them (needs --method rsync)
 ///   --mode <files|folders>       Transfer mode (default: folders)
 ///   --method <standard|rsync>    Transfer method (default: standard)
 ///   --exclude <pattern>          Exclusion pattern (repeatable)
@@ -152,6 +154,7 @@ fn run_cli(args: &[String]) -> i32 {
     let mut do_move = false;
     let mut conflict_mode = ConflictMode::Skip;
     let mut strip_spaces = false;
+    let mut resume = false;
     let mut transfer_mode = TransferMode::FoldersAndFiles;
     let mut transfer_method = TransferMethod::Standard;
     let mut patterns: Vec<String> = Vec::new();
@@ -180,6 +183,7 @@ fn run_cli(args: &[String]) -> i32 {
                 }
             }
             "--strip-spaces" => strip_spaces = true,
+            "--resume" => resume = true,
             "--mode" => {
                 i += 1;
                 if let Some(val) = args.get(i) {
@@ -244,6 +248,11 @@ fn run_cli(args: &[String]) -> i32 {
         return 1;
     };
 
+    if resume && transfer_method != TransferMethod::Rsync {
+        eprintln!("--resume works only with --method rsync");
+        return 1;
+    }
+
     let (tx, rx) = mpsc::channel::<WorkerMsg>();
     let cancel_flag = Arc::new(AtomicBool::new(false));
 
@@ -265,32 +274,52 @@ fn run_cli(args: &[String]) -> i32 {
             strip_spaces,
             transfer_mode,
             method: transfer_method,
+            resume,
         },
         patterns,
     };
-    run_transfer(job, "command line", cancel_flag, tx);
+    // The transfer runs on its own thread so that this one can answer its
+    // messages (the resume question gets no answer here, which stops the run).
+    let worker = thread::spawn(move || run_transfer(job, "command line", cancel_flag, tx));
 
     // Collect results from the transfer
+    let mut code = None;
     for msg in rx {
         match msg {
-            WorkerMsg::Finished(summary) => return cli_output_json("finished", &summary),
-            WorkerMsg::Cancelled(summary) => return cli_output_json("cancelled", &summary),
+            WorkerMsg::Finished(summary) => {
+                code = Some(cli_output_json("finished", &summary));
+                break;
+            }
+            WorkerMsg::Cancelled(summary) => {
+                code = Some(cli_output_json("cancelled", &summary));
+                break;
+            }
             WorkerMsg::Error { message, log } => {
                 let mut j = JsonLine::new();
                 j.text("status", "error")
                     .text("message", &message)
                     .text_or_null("log", log.as_deref());
                 println!("{}", j.finish());
-                return 1;
+                code = Some(1);
+                break;
             }
             WorkerMsg::Progress { .. } => {
                 // Silently consume progress messages in CLI mode
             }
+            WorkerMsg::ResumeUnavailable { .. } => {
+                // There is no one to ask on the command line. Dropping the
+                // reply tells the transfer to stop with an error.
+            }
         }
     }
 
-    eprintln!("Worker channel closed without result");
-    1
+    // The transfer sends its result before it has finished tidying up (removing
+    // its temporary folder, for example), so wait for it before exiting.
+    let _ = worker.join();
+    code.unwrap_or_else(|| {
+        eprintln!("Worker channel closed without result");
+        1
+    })
 }
 
 // -- Running a transfer --------------------------------------------------------
@@ -304,6 +333,8 @@ struct Settings {
     strip_spaces: bool,
     transfer_mode: TransferMode,
     method: TransferMethod,
+    /// rsync only: keep partly copied files so a later run can finish them.
+    resume: bool,
 }
 
 /// Everything one run needs, as chosen in the window or on the command line.
@@ -339,6 +370,14 @@ enum WorkerMsg {
         message: String,
         log: Option<String>,
     },
+    /// rsync cannot resume interrupted transfers between the machines in this
+    /// run. The transfer waits for a reply: true to go on without resuming,
+    /// false to stop. If the reply is dropped unanswered (on the command
+    /// line), the run stops with an error.
+    ResumeUnavailable {
+        reason: String,
+        reply: mpsc::Sender<bool>,
+    },
 }
 
 /// Open the run's log, then hand the work to the routine for this kind of
@@ -360,7 +399,13 @@ fn run_transfer(job: TransferJob, interface: &str, cancel_flag: Arc<AtomicBool>,
         }
     };
 
-    let s = job.settings;
+    let mut s = job.settings;
+    if s.method == TransferMethod::Rsync && s.resume {
+        match settle_resume(&job, &tx, &mut rec) {
+            Some(resume) => s.resume = resume,
+            None => return,
+        }
+    }
     let (dst_host, dst_path) = parse_destination(&job.destination);
     match (&job.source, dst_host) {
         (SourceSelection::Remote(src_host, src_path), Some(dst_host)) => run_remote_to_remote_worker(
@@ -377,6 +422,58 @@ fn run_transfer(job: TransferJob, interface: &str, cancel_flag: Arc<AtomicBool>,
         ),
     }
     rec.end_if_still_open();
+}
+
+/// With "Resume interrupted transfers" chosen, test before the first file that
+/// rsync can keep and reuse partly copied files on every machine in the run.
+/// If it cannot, ask (in the window) whether to go on without resuming.
+/// Returns whether to resume, or None when the run has ended.
+fn settle_resume(job: &TransferJob, tx: &mpsc::Sender<WorkerMsg>, rec: &mut TransferLog) -> Option<bool> {
+    if let Err(e) = rsync_check() {
+        rec.fail_run(e);
+        return None;
+    }
+    let mut hosts: Vec<String> = Vec::new();
+    if let SourceSelection::Remote(host, _) = &job.source {
+        hosts.push(host.clone());
+    }
+    if let (Some(host), _) = parse_destination(&job.destination) {
+        if !hosts.contains(&host) {
+            hosts.push(host);
+        }
+    }
+    for host in &hosts {
+        if let Err(e) = ssh_check(host) {
+            rec.fail_run(e);
+            return None;
+        }
+    }
+    let reason = match resume_problem(&hosts) {
+        None => return Some(true),
+        Some(reason) => reason,
+    };
+
+    let (reply_tx, reply_rx) = mpsc::channel();
+    let _ = tx.send(WorkerMsg::ResumeUnavailable { reason: reason.clone(), reply: reply_tx });
+    let answer = reply_rx.recv();
+    rec.resume_unavailable(&reason, answer == Ok(true));
+    match answer {
+        Ok(true) => Some(false),
+        Ok(false) => {
+            rec.cancel_because(Some(&format!(
+                "Stopped before transferring anything, as interrupted transfers cannot be resumed: {}",
+                reason
+            )));
+            None
+        }
+        Err(_) => {
+            rec.fail_run(format!(
+                "Interrupted transfers cannot be resumed: {}. Nothing was transferred; run again without --resume to copy without resuming.",
+                reason
+            ));
+            None
+        }
+    }
 }
 
 // ── UI construction ────────────────────────────────────────────────────
@@ -472,7 +569,22 @@ fn build_ui(app: &Application) {
     method_box.append(&method_label);
     method_box.append(&chk_standard);
     method_box.append(&chk_rsync);
+
+    // Only rsync can resume, so the box is usable only with rsync chosen. It is
+    // also turned off when a run finds that rsync cannot resume between the
+    // chosen machines, until the source or destination is changed.
+    const RESUME_TIP: &str = "Keep partly copied files so that the next run can finish them (rsync only)";
+    let chk_resume = CheckButton::with_label("Resume interrupted transfers");
+    chk_resume.set_sensitive(false);
+    chk_resume.set_tooltip_text(Some(RESUME_TIP));
+    method_box.append(&chk_resume);
     root.append(&method_box);
+    let resume_blocked = Rc::new(Cell::new(false));
+    chk_rsync.connect_toggled({
+        let chk_resume = chk_resume.clone();
+        let resume_blocked = resume_blocked.clone();
+        move |rsync| chk_resume.set_sensitive(rsync.is_active() && !resume_blocked.get())
+    });
 
     root.append(&Separator::new(Orientation::Horizontal));
 
@@ -539,6 +651,22 @@ fn build_ui(app: &Application) {
     let chk_strip_spaces = CheckButton::with_label("Remove spaces from filenames");
     chk_strip_spaces.set_active(false);
     root.append(&chk_strip_spaces);
+
+    // A new source or destination may involve other machines, so the resume
+    // box can be tried again.
+    for entry in [&src_entry, &dst_entry] {
+        entry.connect_changed({
+            let chk_resume = chk_resume.clone();
+            let chk_rsync = chk_rsync.clone();
+            let resume_blocked = resume_blocked.clone();
+            move |_| {
+                if resume_blocked.replace(false) {
+                    chk_resume.set_sensitive(chk_rsync.is_active());
+                    chk_resume.set_tooltip_text(Some(RESUME_TIP));
+                }
+            }
+        });
+    }
 
     root.append(&Separator::new(Orientation::Horizontal));
 
@@ -828,6 +956,8 @@ fn build_ui(app: &Application) {
         let chk_rename = chk_rename.clone();
         let chk_strip_spaces = chk_strip_spaces.clone();
         let chk_rsync = chk_rsync.clone();
+        let chk_resume = chk_resume.clone();
+        let resume_blocked = resume_blocked.clone();
         let exclusions = exclusions.clone();
         let progress_bar = progress_bar.clone();
         let status_label = status_label.clone();
@@ -900,6 +1030,9 @@ fn build_ui(app: &Application) {
             } else {
                 TransferMethod::Standard
             };
+            let resume = transfer_method == TransferMethod::Rsync
+                && chk_resume.is_active()
+                && chk_resume.is_sensitive();
 
             let patterns: Vec<String> = exclusions.borrow().clone();
 
@@ -937,6 +1070,7 @@ fn build_ui(app: &Application) {
                     strip_spaces,
                     transfer_mode,
                     method: transfer_method,
+                    resume,
                 },
                 patterns,
             };
@@ -950,10 +1084,47 @@ fn build_ui(app: &Application) {
             let btn_cancel_c = btn_cancel.clone();
             let window_c = window.clone();
             let running_c = running.clone();
+            let chk_resume_c = chk_resume.clone();
+            let resume_blocked_c = resume_blocked.clone();
+            // Set when the person chose to stop at the resume question, so the
+            // run's end needs no further dialog.
+            let stopped_at_question = Rc::new(Cell::new(false));
 
             glib::timeout_add_local(std::time::Duration::from_millis(50), move || {
                 while let Ok(msg) = rx.try_recv() {
                     match msg {
+                        WorkerMsg::ResumeUnavailable { reason, reply } => {
+                            resume_blocked_c.set(true);
+                            chk_resume_c.set_active(false);
+                            chk_resume_c.set_sensitive(false);
+                            chk_resume_c.set_tooltip_text(Some(&format!(
+                                "Not available between these machines: {}. Change the source or destination to try again.",
+                                reason
+                            )));
+                            progress_bar_c.set_text(Some("Waiting for your answer"));
+                            let question = gtk4::AlertDialog::builder()
+                                .modal(true)
+                                .message("Interrupted transfers cannot be resumed")
+                                .detail(format!(
+                                    "Kosmokopy tested this before starting: {}.\n\nIf you continue, the transfer runs without resuming: a file that is only partly copied when a transfer is interrupted will be copied again from the start next time.",
+                                    reason
+                                ))
+                                .buttons(["Stop", "Continue without resuming"])
+                                .cancel_button(0)
+                                .default_button(1)
+                                .build();
+                            let stopped = stopped_at_question.clone();
+                            let progress = progress_bar_c.clone();
+                            question.choose(Some(&window_c), gio::Cancellable::NONE, move |answer| {
+                                let go_on = matches!(answer, Ok(1));
+                                if go_on {
+                                    progress.set_text(Some("Scanning..."));
+                                } else {
+                                    stopped.set(true);
+                                }
+                                let _ = reply.send(go_on);
+                            });
+                        }
                         WorkerMsg::Progress { done, total, file } => {
                             let frac = if total > 0 {
                                 done as f64 / total as f64
@@ -1010,6 +1181,8 @@ fn build_ui(app: &Application) {
                                 "Completed with skipped files"
                             };
 
+                            let note = kept_sources_note(do_move, &skipped);
+
                             // Combine skipped and errors for the dialog
                             let mut all_notes = Vec::new();
                             if !skipped.is_empty() {
@@ -1020,7 +1193,7 @@ fn build_ui(app: &Application) {
                                 all_notes.push(format!("Errors ({}):", errors.len()));
                                 all_notes.extend(errors);
                             }
-                            show_result_dialog(&window_c, title, &with_log_path(&summary, &log), &all_notes);
+                            show_result_dialog(&window_c, title, &with_log_path(&summary, &log), note.as_deref(), &all_notes);
 
                             return glib::ControlFlow::Break;
                         }
@@ -1034,7 +1207,7 @@ fn build_ui(app: &Application) {
                             btn_cancel_c.set_label("Cancel");
                             *running_c.borrow_mut() = false;
 
-                            show_result_dialog(&window_c, "Error", &with_log_path(&e, &log), &[]);
+                            show_result_dialog(&window_c, "Error", &with_log_path(&e, &log), None, &[]);
 
                             return glib::ControlFlow::Break;
                         }
@@ -1071,6 +1244,13 @@ fn build_ui(app: &Application) {
                             btn_cancel_c.set_label("Cancel");
                             *running_c.borrow_mut() = false;
 
+                            if stopped_at_question.get() {
+                                progress_bar_c.set_text(Some("Stopped"));
+                                status_label_c.set_text("Stopped; nothing was transferred.");
+                                return glib::ControlFlow::Break;
+                            }
+
+                            let note = kept_sources_note(do_move, &skipped);
                             let mut all_notes = Vec::new();
                             if !skipped.is_empty() {
                                 all_notes.push(format!("Skipped ({}):", skipped.len()));
@@ -1080,7 +1260,7 @@ fn build_ui(app: &Application) {
                                 all_notes.push(format!("Errors ({}):", errors.len()));
                                 all_notes.extend(errors);
                             }
-                            show_result_dialog(&window_c, "Cancelled", &with_log_path(&summary, &log), &all_notes);
+                            show_result_dialog(&window_c, "Cancelled", &with_log_path(&summary, &log), note.as_deref(), &all_notes);
 
                             return glib::ControlFlow::Break;
                         }
@@ -1116,6 +1296,24 @@ fn dir_row_editable(label_text: &str) -> (GtkBox, Button, Entry) {
 }
 
 
+/// Why a file was skipped when a different file with the same name was already
+/// at the destination and Skip was chosen.
+const DIFFERENT_VERSION: &str = "different version exists at destination";
+
+/// After a move, a note for the result dialog about the files that were not
+/// moved because a different file with the same name was already at the
+/// destination and Skip was chosen: their source files are still in place.
+fn kept_sources_note(do_move: bool, skipped: &[String]) -> Option<String> {
+    let kept = skipped.iter().filter(|s| s.ends_with(DIFFERENT_VERSION)).count();
+    if !do_move || kept == 0 {
+        return None;
+    }
+    Some(format!(
+        "{} file(s) were not moved, because a different file with the same name is already at the destination, so their source files have been kept. To move them, run the transfer again with Overwrite or Auto-rename selected.",
+        kept
+    ))
+}
+
 /// The summary text for the result dialog, with where the run's log was written.
 fn with_log_path(summary: &str, log: &Option<String>) -> String {
     match log {
@@ -1126,7 +1324,7 @@ fn with_log_path(summary: &str, log: &Option<String>) -> String {
 
 // ── Helper: result dialog with scrollable error list ───────────────────
 
-fn show_result_dialog(parent: &ApplicationWindow, title: &str, summary: &str, errors: &[String]) {
+fn show_result_dialog(parent: &ApplicationWindow, title: &str, summary: &str, note: Option<&str>, errors: &[String]) {
     let dialog = Window::builder()
         .title(title)
         .modal(true)
@@ -1148,6 +1346,15 @@ fn show_result_dialog(parent: &ApplicationWindow, title: &str, summary: &str, er
     summary_label.set_wrap(true);
     summary_label.set_markup(&format!("<big><b>{}</b></big>", glib::markup_escape_text(summary)));
     vbox.append(&summary_label);
+
+    if let Some(note) = note {
+        let note_label = Label::new(None);
+        note_label.set_halign(Align::Start);
+        note_label.set_xalign(0.0);
+        note_label.set_wrap(true);
+        note_label.set_markup(&format!("<b>Note:</b> {}", glib::markup_escape_text(note)));
+        vbox.append(&note_label);
+    }
 
     // Scrollable error list
     if !errors.is_empty() {
@@ -2207,6 +2414,7 @@ impl TransferLog {
                 ConflictMode::Rename => "rename",
             })
             .flag("strip_spaces", s.strip_spaces)
+            .flag("resume", s.method == TransferMethod::Rsync && s.resume)
             .list("exclusions", &job.patterns);
         rec.write(line);
 
@@ -2372,9 +2580,20 @@ impl TransferLog {
     }
 
     fn cancel(&mut self) {
-        self.end_line("cancelled", None);
+        self.cancel_because(None);
+    }
+
+    fn cancel_because(&mut self, message: Option<&str>) {
+        self.end_line("cancelled", message);
         let summary = self.summary();
         let _ = self.tx.send(WorkerMsg::Cancelled(summary));
+    }
+
+    /// The resume test failed: record why, and whether the run went on without resuming.
+    fn resume_unavailable(&mut self, reason: &str, continued: bool) {
+        let mut l = self.line("resume_unavailable");
+        l.text("reason", reason).flag("continued", continued);
+        self.write(l);
     }
 
     /// End the run with an error that stopped it as a whole (not one file).
@@ -2565,6 +2784,13 @@ const SSH_CTL: [&str; 6] = [
     "-o", "ControlPersist=60",
 ];
 
+/// Where rsync keeps a partly copied file when "Resume interrupted transfers"
+/// is chosen: a folder beside the file's destination. The next run that copies
+/// the same file finds it there and sends only the rest; rsync deletes it once
+/// the file is complete.
+const PARTIAL_DIR: &str = ".rsync-partial";
+const PARTIAL_DIR_ARG: &str = "--partial-dir=.rsync-partial";
+
 /// The same options as one command, for rsync's -e.
 const RSYNC_SSH: &str =
     "ssh -o ControlMaster=auto -o ControlPath=/tmp/kosmokopy_ssh_%h_%p_%r -o ControlPersist=60";
@@ -2630,6 +2856,15 @@ fn remote_existing_files(host: &str, base: &str) -> HashSet<String> {
     }
 }
 
+/// Delete a source file on a remote host, for a move.
+fn delete_remote_source(host: &str, path: &str) -> Result<(), String> {
+    if ssh_rm(host, path) {
+        Ok(())
+    } else {
+        Err(format!("could not delete it on {}", host))
+    }
+}
+
 /// Delete one file on a remote host; true if that worked.
 fn ssh_rm(host: &str, path: &str) -> bool {
     matches!(
@@ -2642,6 +2877,148 @@ fn ssh_rm(host: &str, path: &str) -> bool {
     )
 }
 
+/// Test, with a small file, that rsync keeps and reuses partly copied files on
+/// this machine and both ways between this machine and each remote host. Each
+/// test puts the first part of the file where rsync keeps partly copied files,
+/// then copies the file: rsync passes if the copy is complete and correct and
+/// the partial file has gone, which shows rsync used it. None if every test
+/// passed; otherwise why resuming cannot be used.
+fn resume_problem(hosts: &[String]) -> Option<String> {
+    let dir = std::env::temp_dir().join(format!(
+        "kosmokopy_resume_test_{}_{}",
+        std::process::id(),
+        RUN_COUNTER.fetch_add(1, Ordering::SeqCst)
+    ));
+    let result = resume_tests(&dir, hosts);
+    let _ = fs::remove_dir_all(&dir);
+    result.err()
+}
+
+fn resume_tests(dir: &Path, hosts: &[String]) -> Result<(), String> {
+    let local_error = |e: std::io::Error| format!("the test could not be set up on this machine ({})", e);
+    let data: Vec<u8> = (0..65_536u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8).collect();
+    let partial = &data[..16_384];
+    fs::create_dir_all(dir).map_err(local_error)?;
+    let probe = dir.join("probe");
+    fs::write(&probe, &data).map_err(local_error)?;
+    let want = compute_sha256_local(&probe).map_err(local_error)?;
+
+    // This machine to itself.
+    let out = dir.join("local");
+    plant_partial(&out, partial).map_err(local_error)?;
+    rsync_test(&["-a", "--checksum", PARTIAL_DIR_ARG], probe.as_os_str(), out.join("probe").as_os_str())
+        .map_err(|e| format!("rsync on this machine failed a test copy with resuming on ({})", e))?;
+    partial_was_used(&out, &want).map_err(|e| format!("rsync on this machine {}", e))?;
+
+    for (n, host) in hosts.iter().enumerate() {
+        let remote_dir = ssh_text(host, "mktemp -d 2>/dev/null || mktemp -d -t kosmokopy")
+            .map_err(|e| format!("the test could not be set up on {} ({})", host, e))?;
+        let remote_dir = remote_dir.trim().to_string();
+        let result = resume_tests_with_host(host, &remote_dir, &probe, partial, &want, &dir.join(format!("from_{}", n)));
+        let _ = ssh_text(host, &format!("rm -rf {}", shell_quote(&remote_dir)));
+        result?;
+    }
+    Ok(())
+}
+
+fn resume_tests_with_host(host: &str, remote_dir: &str, probe: &Path, partial: &[u8], want: &str, back: &Path) -> Result<(), String> {
+    let remote_probe = format!("{}/probe", remote_dir);
+    let rsync_remote = |path: &str| -> std::ffi::OsString { remote_label(host, &rsync_escape_remote(path)).into() };
+    let remote_args = ["-az", "--checksum", PARTIAL_DIR_ARG, "-e", RSYNC_SSH];
+
+    // This machine to the host: the host keeps the partial file.
+    let partial_dir = format!("{}/{}", remote_dir, PARTIAL_DIR);
+    ssh_with_input(
+        host,
+        &format!("mkdir -p {} && cat > {}", shell_quote(&partial_dir), shell_quote(&format!("{}/probe", partial_dir))),
+        partial,
+    )
+    .map_err(|e| format!("the test could not be set up on {} ({})", host, e))?;
+    rsync_test(&remote_args, probe.as_os_str(), &rsync_remote(&remote_probe))
+        .map_err(|e| format!("a test copy to {} with resuming on failed ({})", host, e))?;
+    let check = ssh_text(
+        host,
+        &format!(
+            "test ! -e {} && (sha256sum {p} 2>/dev/null || shasum -a 256 {p})",
+            shell_quote(&format!("{}/probe", partial_dir)),
+            p = shell_quote(&remote_probe)
+        ),
+    );
+    if !matches!(&check, Ok(out) if out.split_whitespace().next() == Some(want)) {
+        return Err(format!("rsync on {} did not reuse a partly copied file", host));
+    }
+
+    // The host to this machine: this machine keeps the partial file.
+    plant_partial(back, partial).map_err(|e| format!("the test could not be set up on this machine ({})", e))?;
+    rsync_test(&remote_args, &rsync_remote(&remote_probe), back.join("probe").as_os_str())
+        .map_err(|e| format!("a test copy from {} with resuming on failed ({})", host, e))?;
+    partial_was_used(back, want).map_err(|e| format!("rsync on this machine {} when copying from {}", e, host))
+}
+
+/// Put `partial` where rsync keeps a partly copied file called "probe" in `dir`.
+fn plant_partial(dir: &Path, partial: &[u8]) -> std::io::Result<()> {
+    fs::create_dir_all(dir.join(PARTIAL_DIR))?;
+    fs::write(dir.join(PARTIAL_DIR).join("probe"), partial)
+}
+
+/// After a test copy into `dir`: Ok if rsync finished "probe" correctly and
+/// removed the partial file it was given.
+fn partial_was_used(dir: &Path, want: &str) -> Result<(), String> {
+    if dir.join(PARTIAL_DIR).join("probe").exists() {
+        return Err("did not reuse a partly copied file".to_string());
+    }
+    match compute_sha256_local(&dir.join("probe")) {
+        Ok(hash) if hash == want => Ok(()),
+        _ => Err("did not finish a partly copied file correctly".to_string()),
+    }
+}
+
+/// Run one rsync test copy; Err holds rsync's last line of error output.
+fn rsync_test(args: &[&str], from: &std::ffi::OsStr, to: &std::ffi::OsStr) -> Result<(), String> {
+    match Command::new("rsync").args(args).arg(from).arg(to).output() {
+        Ok(o) if o.status.success() => Ok(()),
+        Ok(o) => {
+            let err = String::from_utf8_lossy(&o.stderr);
+            Err(match err.lines().rev().find(|l| !l.trim().is_empty()) {
+                Some(line) => line.trim().to_string(),
+                None => format!("exit code {}", o.status.code().unwrap_or(-1)),
+            })
+        }
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+/// Run a command on a remote host and return what it printed.
+fn ssh_text(host: &str, command: &str) -> Result<String, String> {
+    match Command::new("ssh").args(SSH_CTL).arg(host).arg(command).output() {
+        Ok(o) if o.status.success() => Ok(String::from_utf8_lossy(&o.stdout).to_string()),
+        Ok(o) => Err(String::from_utf8_lossy(&o.stderr).trim().to_string()),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+/// Run a command on a remote host with `input` as its standard input.
+fn ssh_with_input(host: &str, command: &str, input: &[u8]) -> Result<(), String> {
+    let mut child = Command::new("ssh")
+        .args(SSH_CTL)
+        .arg(host)
+        .arg(command)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|e| e.to_string())?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin.write_all(input).map_err(|e| e.to_string())?;
+    }
+    let o = child.wait_with_output().map_err(|e| e.to_string())?;
+    if o.status.success() {
+        Ok(())
+    } else {
+        Err(String::from_utf8_lossy(&o.stderr).trim().to_string())
+    }
+}
+
 /// One end of a single-file copy: a path on this machine or on a remote host.
 enum Location<'a> {
     Local(&'a Path),
@@ -2649,8 +3026,8 @@ enum Location<'a> {
 }
 
 /// Copy one file with scp (the standard method) or rsync, where at least one
-/// end is on a remote host.
-fn copy_with(method: TransferMethod, from: Location, to: Location) -> Result<(), String> {
+/// end is on a remote host. With `resume`, rsync keeps a partly copied file.
+fn copy_with(method: TransferMethod, resume: bool, from: Location, to: Location) -> Result<(), String> {
     let arg = |l: &Location| -> std::ffi::OsString {
         match l {
             Location::Local(p) => p.as_os_str().to_os_string(),
@@ -2669,6 +3046,7 @@ fn copy_with(method: TransferMethod, from: Location, to: Location) -> Result<(),
             "rsync",
             Command::new("rsync")
                 .args(["-az", "--checksum"])
+                .args(if resume { &[PARTIAL_DIR_ARG][..] } else { &[] })
                 .arg("-e")
                 .arg(RSYNC_SSH)
                 .arg(arg(&from))
@@ -2685,20 +3063,54 @@ fn copy_with(method: TransferMethod, from: Location, to: Location) -> Result<(),
 
 /// A folder on this machine where remote to remote transfers stage each file
 /// on its way through. It is removed when the run ends, however it ends.
-struct RelayDir(PathBuf);
+/// When resuming, the folder is the same for every run from one source host,
+/// and only its empty folders are removed, so a file partly copied from the
+/// source host is still there for the next run to finish.
+struct RelayDir {
+    path: PathBuf,
+    keep_partial_files: bool,
+}
 
 impl RelayDir {
-    fn create() -> std::io::Result<RelayDir> {
-        let dir = std::env::temp_dir().join(format!("kosmokopy_relay_{}", std::process::id()));
-        fs::create_dir_all(&dir)?;
-        Ok(RelayDir(dir))
+    fn create(src_host: &str, resume: bool) -> std::io::Result<RelayDir> {
+        let path = if resume {
+            let host: String = src_host
+                .chars()
+                .map(|c| if c.is_ascii_alphanumeric() || c == '.' || c == '-' { c } else { '_' })
+                .collect();
+            std::env::temp_dir().join("kosmokopy_relay_resume").join(host)
+        } else {
+            std::env::temp_dir().join(format!("kosmokopy_relay_{}", std::process::id()))
+        };
+        fs::create_dir_all(&path)?;
+        Ok(RelayDir { path, keep_partial_files: resume })
     }
 }
 
 impl Drop for RelayDir {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
+        if self.keep_partial_files {
+            remove_empty_dirs(&self.path);
+            // The folder that holds one per source host, if it is now empty.
+            if let Some(parent) = self.path.parent() {
+                let _ = fs::remove_dir(parent);
+            }
+        } else {
+            let _ = fs::remove_dir_all(&self.path);
+        }
     }
+}
+
+/// Remove every empty folder under `dir`, and `dir` itself if it ends up empty.
+fn remove_empty_dirs(dir: &Path) {
+    if let Ok(entries) = fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            if entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+                remove_empty_dirs(&entry.path());
+            }
+        }
+    }
+    let _ = fs::remove_dir(dir);
 }
 
 /// A remote source file's path relative to the source folder, and whether the
@@ -2714,22 +3126,61 @@ fn remote_relative(remote_file: &str, src_base: &str) -> Option<(String, bool)> 
         .map(|rel| (rel.to_string(), false))
 }
 
+/// An identical copy of the file is already at the destination: a copy skips
+/// the file, and a move only deletes the source. The same on every route.
+fn already_identical(
+    ev: FileEvent,
+    do_move: bool,
+    delete_source: impl FnOnce() -> Result<(), String>,
+    rec: &mut TransferLog,
+) {
+    if !do_move {
+        rec.skipped(ev, "identical at destination");
+        return;
+    }
+    match delete_source() {
+        Ok(()) => rec.copied(ev.moved().note(
+            "an identical copy was already at the destination, so only the source was deleted",
+        )),
+        Err(e) => rec.failed(ev, format!("identical at destination but failed to delete source: {}", e)),
+    }
+}
+
 /// When copying to a remote host, decide where a file goes given the files
-/// already there. None means the file was skipped (and has been recorded).
+/// already there. If one is already at the planned path, the two are compared
+/// (`same_content` gives the hash when they match) and the rules for a local
+/// copy apply. None means the file needs no transfer (and has been recorded).
+#[allow(clippy::too_many_arguments)]
 fn resolve_remote_clash(
     planned: &str,
     host: &str,
-    conflict_mode: ConflictMode,
+    s: Settings,
     existing: &HashSet<String>,
     ev: FileEvent,
+    same_content: impl FnOnce() -> Result<Option<String>, String>,
+    delete_source: impl FnOnce() -> Result<(), String>,
     rec: &mut TransferLog,
 ) -> Option<(String, FileEvent)> {
     if !existing.contains(planned) {
         return Some((planned.to_string(), ev.to(remote_label(host, planned))));
     }
-    match conflict_mode {
+    match same_content() {
+        Err(e) => {
+            rec.failed(
+                ev.to(remote_label(host, planned)),
+                format!("could not compare with the file already at the destination: {}", e),
+            );
+            return None;
+        }
+        Ok(Some(hash)) => {
+            already_identical(ev.to(remote_label(host, planned)).sha256(hash), s.do_move, delete_source, rec);
+            return None;
+        }
+        Ok(None) => {}
+    }
+    match s.conflict_mode {
         ConflictMode::Skip => {
-            rec.skipped(ev.to(remote_label(host, planned)), "already exists at destination");
+            rec.skipped(ev.to(remote_label(host, planned)), DIFFERENT_VERSION);
             None
         }
         ConflictMode::Rename => {
@@ -2923,23 +3374,13 @@ fn local_transfer_one(file_path: &Path, dest: PathBuf, s: Settings, ev: FileEven
     if dest.exists() {
         match compare_files(file_path, &dest) {
             Ok(Some(hash)) => {
-                // An identical file is already there.
                 let ev = ev.to(dest.display().to_string()).size(file_size(file_path)).sha256(hash);
-                if !s.do_move {
-                    rec.skipped(ev, "identical at destination");
-                    return;
-                }
-                match fs::remove_file(file_path) {
-                    Ok(()) => rec.copied(ev.moved().note(
-                        "an identical copy was already at the destination, so only the source was deleted",
-                    )),
-                    Err(e) => rec.failed(ev, format!("identical at destination but failed to delete source: {}", e)),
-                }
+                already_identical(ev, s.do_move, || fs::remove_file(file_path).map_err(|e| e.to_string()), rec);
                 return;
             }
             Ok(None) => match s.conflict_mode {
                 ConflictMode::Skip => {
-                    rec.skipped(ev.to(dest.display().to_string()), "different version exists at destination");
+                    rec.skipped(ev.to(dest.display().to_string()), DIFFERENT_VERSION);
                     return;
                 }
                 ConflictMode::Rename => {
@@ -2971,7 +3412,13 @@ fn local_transfer_one(file_path: &Path, dest: PathBuf, s: Settings, ev: FileEven
 
     let copy_result = match s.method {
         TransferMethod::Standard => fs::copy(file_path, &dest).map(|_| ()).map_err(|e| e.to_string()),
-        TransferMethod::Rsync => match Command::new("rsync").args(["-a", "--checksum"]).arg(file_path).arg(&dest).status() {
+        TransferMethod::Rsync => match Command::new("rsync")
+            .args(["-a", "--checksum"])
+            .args(if s.resume { &[PARTIAL_DIR_ARG][..] } else { &[] })
+            .arg(file_path)
+            .arg(&dest)
+            .status()
+        {
             Ok(st) if st.success() => Ok(()),
             Ok(st) => Err(format!("rsync failed (exit code {})", st.code().unwrap_or(-1))),
             Err(e) => Err(e.to_string()),
@@ -3109,14 +3556,22 @@ fn run_local_to_remote_worker(
 
 /// Send one local file to a remote host, check it, and record what happened.
 fn upload_one(local: &Path, planned: &str, host: &str, s: Settings, existing: &mut HashSet<String>, rec: &mut TransferLog) {
-    let ev = FileEvent::new(local.display().to_string());
-    let (remote, ev) = match resolve_remote_clash(planned, host, s.conflict_mode, existing, ev, rec) {
+    let ev = FileEvent::new(local.display().to_string()).size(file_size(local));
+    let (remote, ev) = match resolve_remote_clash(
+        planned,
+        host,
+        s,
+        existing,
+        ev,
+        || verify_remote_hash(local, host, planned),
+        || fs::remove_file(local).map_err(|e| e.to_string()),
+        rec,
+    ) {
         Some(x) => x,
         None => return,
     };
-    let ev = ev.size(file_size(local));
 
-    if let Err(e) = copy_with(s.method, Location::Local(local), Location::Remote { host, path: &remote }) {
+    if let Err(e) = copy_with(s.method, s.resume, Location::Local(local), Location::Remote { host, path: &remote }) {
         rec.failed(ev, e);
         return;
     }
@@ -3245,9 +3700,25 @@ fn download_one(src_host: &str, remote_file: &str, dest: PathBuf, s: Settings, e
     let mut dest = dest;
     let mut ev = ev;
     if dest.exists() {
+        // Compare with the file already there, as for a local copy.
+        match verify_remote_hash(&dest, src_host, remote_file) {
+            Err(e) => {
+                rec.failed(
+                    ev.to(dest.display().to_string()),
+                    format!("could not compare with the file already at the destination: {}", e),
+                );
+                return;
+            }
+            Ok(Some(hash)) => {
+                let ev = ev.to(dest.display().to_string()).size(file_size(&dest)).sha256(hash);
+                already_identical(ev, s.do_move, || delete_remote_source(src_host, remote_file), rec);
+                return;
+            }
+            Ok(None) => {}
+        }
         match s.conflict_mode {
             ConflictMode::Skip => {
-                rec.skipped(ev.to(dest.display().to_string()), "already exists at destination");
+                rec.skipped(ev.to(dest.display().to_string()), DIFFERENT_VERSION);
                 return;
             }
             ConflictMode::Rename => {
@@ -3260,7 +3731,7 @@ fn download_one(src_host: &str, remote_file: &str, dest: PathBuf, s: Settings, e
     }
     let ev = ev.to(dest.display().to_string());
 
-    if let Err(e) = copy_with(s.method, Location::Remote { host: src_host, path: remote_file }, Location::Local(&dest)) {
+    if let Err(e) = copy_with(s.method, s.resume, Location::Remote { host: src_host, path: remote_file }, Location::Local(&dest)) {
         rec.failed(ev, format!("download from source failed: {}", e));
         return;
     }
@@ -3330,7 +3801,7 @@ fn run_remote_to_remote_worker(
         return;
     }
 
-    let relay = match RelayDir::create() {
+    let relay = match RelayDir::create(src_host, s.resume) {
         Ok(d) => d,
         Err(e) => {
             rec.fail_run(format!("Failed to create temp directory: {}", e));
@@ -3377,7 +3848,7 @@ fn run_remote_to_remote_worker(
         if let Some(parent) = Path::new(&dst_remote).parent() {
             dst_dirs.insert(parent.to_string_lossy().to_string());
         }
-        transfers.push((remote_file, dst_remote, relay.0.join(&rel)));
+        transfers.push((remote_file, dst_remote, relay.path.join(&rel)));
     }
 
     if let Err(e) = remote_mkdirs(dst_host, &dst_dirs) {
@@ -3411,7 +3882,20 @@ fn relay_one(
     rec: &mut TransferLog,
 ) {
     let ev = FileEvent::new(remote_label(src_host, src_remote));
-    let (dst_remote, ev) = match resolve_remote_clash(planned, dst_host, s.conflict_mode, existing, ev, rec) {
+    let (dst_remote, ev) = match resolve_remote_clash(
+        planned,
+        dst_host,
+        s,
+        existing,
+        ev,
+        || {
+            let source = compute_sha256_remote(src_host, src_remote)?;
+            let there = compute_sha256_remote(dst_host, planned)?;
+            Ok(if source == there { Some(source) } else { None })
+        },
+        || delete_remote_source(src_host, src_remote),
+        rec,
+    ) {
         Some(x) => x,
         None => return,
     };
@@ -3424,7 +3908,7 @@ fn relay_one(
     }
 
     // 1. Source host to this machine.
-    if let Err(e) = copy_with(s.method, Location::Remote { host: src_host, path: src_remote }, Location::Local(staging)) {
+    if let Err(e) = copy_with(s.method, s.resume, Location::Remote { host: src_host, path: src_remote }, Location::Local(staging)) {
         rec.failed(ev, format!("download from source failed: {}", e));
         return;
     }
@@ -3444,7 +3928,7 @@ fn relay_one(
     let ev = ev.size(file_size(staging));
 
     // 2. This machine to the destination host.
-    if let Err(e) = copy_with(s.method, Location::Local(staging), Location::Remote { host: dst_host, path: &dst_remote }) {
+    if let Err(e) = copy_with(s.method, s.resume, Location::Local(staging), Location::Remote { host: dst_host, path: &dst_remote }) {
         let _ = fs::remove_file(staging);
         rec.failed(ev, format!("upload to destination failed: {}", e));
         return;
@@ -3507,6 +3991,7 @@ mod tests {
                 strip_spaces: false,
                 transfer_mode: TransferMode::FilesOnly,
                 method: TransferMethod::Rsync,
+                resume: false,
             },
             patterns: vec!["/cache".to_string(), "~*.tmp".to_string()],
         }
@@ -3557,28 +4042,87 @@ mod tests {
         assert_eq!(find_unique_remote_path_from_set("/d/same.txt", &existing), "/d/same_2.txt");
     }
 
+    fn settings(conflict_mode: ConflictMode, do_move: bool) -> Settings {
+        Settings { conflict_mode, do_move, ..job().settings }
+    }
+
     #[test]
     fn remote_clash_sees_files_written_earlier_in_the_run() {
         let dir = temp_folder("clash");
         let (tx, _rx) = mpsc::channel();
         let mut rec = TransferLog::start(&dir, &job(), "test", tx).unwrap();
         let mut existing: HashSet<String> = HashSet::new();
+        let differ = || Ok(None);
+        let keep = || -> Result<(), String> { panic!("the source must not be deleted") };
+        let rename = settings(ConflictMode::Rename, false);
 
         // The first file takes the name; once written it is in the set.
-        let (first, _) = resolve_remote_clash("/d/same.txt", "h", ConflictMode::Rename, &existing, FileEvent::new("a".into()), &mut rec).unwrap();
+        let (first, _) = resolve_remote_clash("/d/same.txt", "h", rename, &existing, FileEvent::new("a".into()), differ, keep, &mut rec).unwrap();
         assert_eq!(first, "/d/same.txt");
         existing.insert(first);
 
-        // The second file with that name is renamed, or skipped.
-        let (second, ev) = resolve_remote_clash("/d/same.txt", "h", ConflictMode::Rename, &existing, FileEvent::new("b".into()), &mut rec).unwrap();
+        // A second, different file with that name is renamed, skipped or overwritten.
+        let (second, ev) = resolve_remote_clash("/d/same.txt", "h", rename, &existing, FileEvent::new("b".into()), differ, keep, &mut rec).unwrap();
         assert_eq!(second, "/d/same_1.txt");
         assert_eq!(ev.renamed_from.as_deref(), Some("h:/d/same.txt"));
-        assert!(resolve_remote_clash("/d/same.txt", "h", ConflictMode::Skip, &existing, FileEvent::new("c".into()), &mut rec).is_none());
-        let (_, ev) = resolve_remote_clash("/d/same.txt", "h", ConflictMode::Overwrite, &existing, FileEvent::new("d".into()), &mut rec).unwrap();
+        let skip = settings(ConflictMode::Skip, false);
+        assert!(resolve_remote_clash("/d/same.txt", "h", skip, &existing, FileEvent::new("c".into()), differ, keep, &mut rec).is_none());
+        let overwrite = settings(ConflictMode::Overwrite, false);
+        let (_, ev) = resolve_remote_clash("/d/same.txt", "h", overwrite, &existing, FileEvent::new("d".into()), differ, keep, &mut rec).unwrap();
         assert!(ev.replaced_existing);
-        assert_eq!(rec.skipped.len(), 1);
+        assert_eq!(rec.skipped, vec!["c: different version exists at destination".to_string()]);
         rec.finish();
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn remote_clash_with_an_identical_file_follows_the_local_rules() {
+        let dir = temp_folder("identical");
+        let (tx, _rx) = mpsc::channel();
+        let mut rec = TransferLog::start(&dir, &job(), "test", tx).unwrap();
+        let existing: HashSet<String> = ["/d/same.txt".to_string()].into_iter().collect();
+        let same = || Ok(Some("abc".to_string()));
+        let keep = || -> Result<(), String> { panic!("a copy must not delete the source") };
+
+        // Whatever the setting, a copy skips a file that is already there unchanged.
+        for mode in [ConflictMode::Skip, ConflictMode::Overwrite, ConflictMode::Rename] {
+            assert!(resolve_remote_clash("/d/same.txt", "h", settings(mode, false), &existing, FileEvent::new("a".into()), same, keep, &mut rec).is_none());
+        }
+        assert_eq!(rec.skipped.len(), 3);
+        assert!(rec.skipped.iter().all(|s| s == "a: identical at destination"));
+
+        // A move deletes only the source.
+        let deleted = Cell::new(false);
+        let move_it = settings(ConflictMode::Overwrite, true);
+        let delete = || {
+            deleted.set(true);
+            Ok(())
+        };
+        assert!(resolve_remote_clash("/d/same.txt", "h", move_it, &existing, FileEvent::new("b".into()), same, delete, &mut rec).is_none());
+        assert!(deleted.get());
+        assert_eq!(rec.copied, 1);
+
+        // If the files cannot be compared, the file fails rather than being guessed at.
+        let cannot = || Err("no connection".to_string());
+        assert!(resolve_remote_clash("/d/same.txt", "h", move_it, &existing, FileEvent::new("c".into()), cannot, keep, &mut rec).is_none());
+        assert_eq!(rec.errors, vec!["c: could not compare with the file already at the destination: no connection".to_string()]);
+        rec.finish();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn note_on_sources_kept_after_a_move() {
+        let skipped = vec![
+            "/src/a.jpg: different version exists at destination".to_string(),
+            "/src/b.jpg: identical at destination".to_string(),
+            "host:/src/c.jpg: different version exists at destination".to_string(),
+        ];
+        let note = kept_sources_note(true, &skipped).unwrap();
+        assert!(note.starts_with("2 file(s) were not moved"), "{}", note);
+        assert!(note.contains("Overwrite or Auto-rename"));
+        // A copy keeps every source anyway, and a move with nothing kept needs no note.
+        assert!(kept_sources_note(false, &skipped).is_none());
+        assert!(kept_sources_note(true, &skipped[1..2]).is_none());
     }
 
     #[test]

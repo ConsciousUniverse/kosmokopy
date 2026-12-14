@@ -9,6 +9,9 @@ when the KOSMOKOPY_TEST_REMOTE_* variables are not set.
 """
 
 import hashlib
+import json
+import tempfile
+from pathlib import Path
 
 import pytest  # noqa: F401  (the "route" fixture comes from conftest.py)
 
@@ -75,6 +78,17 @@ class TestCopyAndMove:
         assert route.dst.tree() == {"only.txt": h(b"just one\n")}
 
 
+    def test_no_temporary_folder_is_left(self, route, tmp_path):
+        # Remote to remote transfers pass each file through a folder named
+        # after the program's process id; it must be gone when the run ends.
+        route.src.write(PHOTOS)
+        result = route.run("photos", log_dir=tmp_path / "logs")
+        assert result["status"] == "finished", result
+        with open(result["log"], encoding="utf-8") as f:
+            pid = json.loads(f.readline())["run"].split("_")[-2]
+        assert not (Path(tempfile.gettempdir()) / "kosmokopy_relay_{}".format(pid)).exists()
+
+
 # -- A second run onto the same destination --------------------------------
 
 
@@ -112,6 +126,55 @@ class TestSecondRun:
         tree = route.dst.tree()
         assert tree["photos/top.txt"] == h(b"top level\n")
         assert tree["photos/top_1.txt"] == h(b"changed\n")
+
+
+# -- A file already at the destination ---------------------------------------
+#
+# The same rules apply on every route: a file with the same content as the one
+# already at the destination is skipped whatever "If file already exists" says
+# (and a move only deletes the source, so the file then exists only at the
+# destination), while a file with the same name but different content is
+# skipped, overwritten or renamed as chosen. Before, the routes involving a remote host
+# did not compare the two files.
+
+
+def reasons(result):
+    return sorted(s.rsplit(": ", 1)[1] for s in result["skipped"])
+
+
+class TestFileAlreadyThere:
+
+    @pytest.mark.parametrize("conflict", ["skip", "overwrite", "rename"])
+    def test_identical_files_are_skipped_whatever_the_setting(self, route, conflict):
+        route.src.write(PHOTOS)
+        route.run("photos")
+        before = route.dst.tree()
+        result = route.run("photos", conflict=conflict)
+        assert result["status"] == "finished", result
+        assert result["copied"] == 0
+        assert result["errors"] == []
+        assert reasons(result) == ["identical at destination"] * 4
+        assert route.dst.tree() == before
+
+    def test_skip_names_a_different_version(self, route):
+        route.src.write(PHOTOS)
+        route.run("photos")
+        route.src.write({"photos/top.txt": b"changed\n"})
+        result = route.run("photos", conflict="skip")
+        assert result["status"] == "finished", result
+        assert reasons(result) == ["different version exists at destination"] + ["identical at destination"] * 3
+
+    @pytest.mark.parametrize("conflict", ["skip", "overwrite", "rename"])
+    def test_move_onto_identical_files_only_deletes_the_source(self, route, conflict):
+        route.src.write(PHOTOS)
+        route.run("photos")
+        before = route.dst.tree()
+        result = route.run("photos", move=True, conflict=conflict)
+        assert result["status"] == "finished", result
+        assert result["copied"] == 4
+        assert result["errors"] == []
+        assert route.dst.tree() == before
+        assert route.src.tree() == {}
 
 
 # -- Two source files with the same name, in "files only" mode -------------

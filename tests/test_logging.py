@@ -93,6 +93,7 @@ class TestLogOnEveryRoute:
         assert first["mode"] == "folders and files"
         assert first["if_file_exists"] == "skip"
         assert first["strip_spaces"] is False
+        assert first["resume"] is False
         assert first["exclusions"] == EXCLUDE
         assert first["machine"]
 
@@ -165,6 +166,23 @@ class TestLogOnEveryRoute:
         assert overwrite[top]["outcome"] == "copied"
         assert overwrite[top]["replaced_existing"] is True
         assert overwrite[top]["destination"] == route.dst.logged("photos/top.txt")
+
+    def test_identical_file_already_there_is_recorded(self, route, tmp_path):
+        route.src.write({"photos/a.txt": b"same\n"})
+        route.run("photos")
+        a = route.src.logged("photos/a.txt")
+
+        copy = file_lines_by_source(read_log(route.run("photos", conflict="overwrite", log_dir=tmp_path / "a")))
+        assert copy[a]["outcome"] == "skipped"
+        assert copy[a]["reason"] == "identical at destination"
+        assert copy[a]["destination"] == route.dst.logged("photos/a.txt")
+        assert copy[a]["sha256"] == h(b"same\n")
+
+        move = file_lines_by_source(read_log(route.run("photos", move=True, log_dir=tmp_path / "b")))
+        assert move[a]["outcome"] == "moved"
+        assert move[a]["note"] == "an identical copy was already at the destination, so only the source was deleted"
+        assert move[a]["sha256"] == h(b"same\n")
+        assert not route.src.exists("photos/a.txt")
 
     def test_same_name_clash_in_one_run_is_recorded(self, route, tmp_path):
         route.src.write({

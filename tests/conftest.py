@@ -84,9 +84,10 @@ requires_rsync = pytest.mark.skipif(
 DEFAULT_LOG_DIR = tempfile.mkdtemp(prefix="kosmokopy_test_logs_")
 
 
-def _env_with_log_dir(log_dir):
+def _env_with_log_dir(log_dir, extra_env=None):
     env = dict(os.environ)
     env["KOSMOKOPY_LOG_DIR"] = str(log_dir if log_dir is not None else DEFAULT_LOG_DIR)
+    env.update(extra_env or {})
     return env
 
 
@@ -104,10 +105,13 @@ def run_kosmokopy(
     method="standard",
     exclude=None,
     log_dir=None,
+    resume=False,
+    extra_env=None,
 ):
     """
     Invoke ``kosmokopy --cli`` with the given options and return the
-    parsed JSON result dict.
+    parsed JSON result dict. ``extra_env`` adds or replaces environment
+    variables for this run only.
 
     Returns a dict with either:
       {"status": "finished", "copied": N, "skipped": [...], "excluded": N, "errors": [...]}
@@ -131,6 +135,9 @@ def run_kosmokopy(
     if strip_spaces:
         cmd.append("--strip-spaces")
 
+    if resume:
+        cmd.append("--resume")
+
     cmd += ["--mode", mode]
     cmd += ["--method", method]
 
@@ -139,7 +146,7 @@ def run_kosmokopy(
             cmd += ["--exclude", pat]
 
     result = subprocess.run(
-        cmd, capture_output=True, text=True, timeout=300, env=_env_with_log_dir(log_dir),
+        cmd, capture_output=True, text=True, timeout=300, env=_env_with_log_dir(log_dir, extra_env),
     )
 
     # Parse the JSON line from stdout
@@ -594,9 +601,8 @@ def _make_endpoint(where, tmp_path, label, second_host=False):
     return RemoteEndpoint(REMOTE_HOST, "{}/{}".format(REMOTE_PATH.rstrip("/"), _unique_name(label)))
 
 
-@pytest.fixture(params=ROUTES, ids=ROUTE_IDS)
-def route(request, tmp_path):
-    src_where, dst_where, method = request.param
+def _route(param, tmp_path):
+    src_where, dst_where, method = param
     if method == "rsync" and shutil.which("rsync") is None:
         pytest.skip("rsync not installed")
     if "remote" in (src_where, dst_where) and not (REMOTE_HOST and REMOTE_PATH):
@@ -611,6 +617,20 @@ def route(request, tmp_path):
     finally:
         src.cleanup()
         dst.cleanup()
+
+
+@pytest.fixture(params=ROUTES, ids=ROUTE_IDS)
+def route(request, tmp_path):
+    yield from _route(request.param, tmp_path)
+
+
+# The four routes that use rsync, for features only rsync has.
+RSYNC_ROUTES = [r for r in ROUTES if r[2] == "rsync"]
+
+
+@pytest.fixture(params=RSYNC_ROUTES, ids=["{}-to-{}-{}".format(*r) for r in RSYNC_ROUTES])
+def rsync_route(request, tmp_path):
+    yield from _route(request.param, tmp_path)
 
 
 # ── Automatic report generation ─────────────────────────────────────────

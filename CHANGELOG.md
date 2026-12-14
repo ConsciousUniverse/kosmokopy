@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.2.2 (2026-12-14)
+
+- **Resume interrupted transfers**: a new option for rsync ("Resume interrupted transfers" in the window, `--resume` on the command line) keeps a partly copied file so that the next run sends only the rest. Before the first file, Kosmokopy tests that rsync can do this on every machine in the run; if it cannot, the window says why, turns the option off and asks whether to continue without it, and the command line stops with an error. The log records the setting, and a `resume_unavailable` line when the test fails. `test_resume.py` covers it on the four rsync routes
+- **Files already at the destination are compared on every route**: a file with the same content as the one already at the destination is skipped whatever the setting, and in a move only its source is deleted, so the file then exists only at the destination; a file with the same name but different content gets the action chosen under "If file already exists" (skip, overwrite or rename). Local copies already worked this way; remote sources and destinations now do too, and Skip says whether the file there is identical or a different version
+- **Note after a move**: when Skip is selected and a different file with the same name is already at the destination, the source file is kept; the completion dialog now says how many files this applies to and how to move them
+- **README corrections**: the descriptions of rsync's checks, the remote browser's destination mode and the runtime requirements now match what the program does
+
 ## 0.2.1 (2026-12-14)
 
 - **The version is shown in the app**: "About Kosmokopy" opens a window with the version, licence and website; on macOS it is in the Kosmokopy menu in the menu bar, and on Linux in a new menu button at the top right of the window. `kosmokopy --version` prints the version, and `test_version.py` checks that it and the transfer log both report the version in `Cargo.toml`
