@@ -8,7 +8,7 @@ set -euo pipefail
 
 APP="Kosmokopy"
 PKG="kosmokopy"
-VERSION="0.1.0"
+VERSION="$(grep -m 1 '^version = ' Cargo.toml | cut -d '"' -f 2)"
 ARCH="$(uname -m)"
 APPDIR="target/appimage/${APP}.AppDir"
 

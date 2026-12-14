@@ -13,10 +13,10 @@ set -euo pipefail
 
 APP="Kosmokopy"
 PKG="kosmokopy"
-VERSION="0.1.0"
 ARCH="$(uname -m)"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_DIR="$(dirname "$SCRIPT_DIR")"
+VERSION="$(grep -m 1 '^version = ' "${PROJECT_DIR}/Cargo.toml" | cut -d '"' -f 2)"
 
 DIST_DIR="${PROJECT_DIR}/target/macos"
 APP_BUNDLE="${DIST_DIR}/${APP}.app"

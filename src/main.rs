@@ -18,7 +18,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use std::collections::HashSet;
 
-use gtk4::glib;
+use gtk4::{gdk, gio, glib};
 use gtk4::prelude::*;
 use gtk4::{
     Align, Application, ApplicationWindow, Box as GtkBox, Button, CheckButton, Entry,
@@ -29,6 +29,7 @@ use sha2::{Sha256, Digest};
 use walkdir::WalkDir;
 
 const APP_ID: &str = "dev.kosmokopy.app";
+const WEBSITE: &str = "https://github.com/ConsciousUniverse/kosmokopy";
 
 // ── Source selection state ──────────────────────────────────────────────
 
@@ -63,12 +64,53 @@ enum ConflictMode {
 
 fn main() -> glib::ExitCode {
     let args: Vec<String> = std::env::args().collect();
+    if args.len() > 1 && args[1] == "--version" {
+        println!("kosmokopy {}", env!("CARGO_PKG_VERSION"));
+        return glib::ExitCode::SUCCESS;
+    }
     if args.len() > 1 && args[1] == "--cli" {
         std::process::exit(run_cli(&args[2..]));
     }
     let app = Application::builder().application_id(APP_ID).build();
+    app.connect_startup(add_about_action);
     app.connect_activate(build_ui);
     app.run()
+}
+
+// -- About window ---------------------------------------------------------
+
+/// Add the "app.about" action. On macOS, GTK already puts an
+/// "About Kosmokopy" item in the application menu that calls this action;
+/// on other systems the window's main menu calls it (see `build_ui`).
+fn add_about_action(app: &Application) {
+    let about = gio::SimpleAction::new("about", None);
+    let app_weak = app.downgrade();
+    about.connect_activate(move |_, _| {
+        if let Some(app) = app_weak.upgrade() {
+            show_about(app.active_window().as_ref());
+        }
+    });
+    app.add_action(&about);
+}
+
+fn show_about(parent: Option<&Window>) {
+    let authors: Vec<&str> = env!("CARGO_PKG_AUTHORS").split(':').collect();
+    let dialog = gtk4::AboutDialog::builder()
+        .program_name("Kosmokopy")
+        .version(env!("CARGO_PKG_VERSION"))
+        .comments("Copies or moves files, locally or over SSH, and checks every copy.")
+        .website(WEBSITE)
+        .copyright("Copyright (C) 2026 Dan Bright")
+        .license_type(gtk4::License::Gpl30Only)
+        .authors(authors)
+        .modal(true)
+        .build();
+    let icon = glib::Bytes::from_static(include_bytes!("../appimage/kosmokopy.png"));
+    if let Ok(logo) = gdk::Texture::from_bytes(&icon) {
+        dialog.set_logo(Some(&logo));
+    }
+    dialog.set_transient_for(parent);
+    dialog.present();
 }
 
 // ── CLI (headless) mode ────────────────────────────────────────────────
@@ -347,6 +389,22 @@ fn build_ui(app: &Application) {
         .default_height(520)
         .resizable(true)
         .build();
+
+    // macOS shows "About Kosmokopy" in its own application menu. Elsewhere
+    // the usual place is a main menu button in the window's title bar.
+    if !cfg!(target_os = "macos") {
+        let menu = gio::Menu::new();
+        menu.append(Some("About Kosmokopy"), Some("app.about"));
+        let menu_button = gtk4::MenuButton::builder()
+            .icon_name("open-menu-symbolic")
+            .menu_model(&menu)
+            .primary(true)
+            .tooltip_text("Main menu")
+            .build();
+        let header = gtk4::HeaderBar::new();
+        header.pack_end(&menu_button);
+        window.set_titlebar(Some(&header));
+    }
 
     let root = GtkBox::new(Orientation::Vertical, 12);
     root.set_margin_top(16);

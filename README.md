@@ -1,12 +1,10 @@
 # Kosmokopy
 
-A GTK4 file copier and mover with filtering, integrity verification, and SSH remote transfer support.
+This is a file copier and mover app for **MacOS** and **Linux**, with filtering, integrity verification, and SSH remote transfer support.
 
-This application was 'vibe coded' using Claude Opus 4.6.
+**IMPORTANT**: This is an **ALPHA VERSION**. It has been tested (manually; through the provided test suite; and in 'production' on my own systems), but file corruption cannot be guaranteed not to happen, and your data may be completely destroyed. **TEST AT YOUR OWN RISK!**.
 
-IMPORTANT: This is an ALPHA VERSION. It has been tested (manually; through the provided test suite; and in 'production' on my own systems), but file corruption cannot be guaranteed and your data may be completely destroyed. TEST AT YOUR OWN RISK.
-
-Binaries for Linux and MacOS are available on the [releases page](https://github.com/ConsciousUniverse/kosmokopy/releases) (expand the 'assets' section).
+The code in this application is written and maintained using the Claude Opus LLM, managed and overseen by [Dan Bright](mailto:dan@danbright.uk). The app is written in Rust and is GTK4 based.
 
 ![Rust](https://img.shields.io/badge/Rust-2021-orange) ![GTK4](https://img.shields.io/badge/GTK4-0.9-blue)
 
@@ -223,7 +221,7 @@ The binary is at `target/release/kosmokopy`.
 ./macos/build-dmg.sh
 ```
 
-Creates `target/macos/Kosmokopy-0.1.0-arm64.dmg` containing a drag-to-install `.app` bundle.
+Creates `target/macos/Kosmokopy-<version>-arm64.dmg` containing a drag-to-install `.app` bundle.
 
 > **Note:** GTK4 must be installed via Homebrew on the target Mac.
 
@@ -233,7 +231,7 @@ Creates `target/macos/Kosmokopy-0.1.0-arm64.dmg` containing a drag-to-install `.
 ./appimage/build-appimage.sh
 ```
 
-Creates a portable `target/appimage/Kosmokopy-0.1.0-x86_64.AppImage`.
+Creates a portable `target/appimage/Kosmokopy-<version>-x86_64.AppImage`.
 
 > **Note:** GTK4 runtime libraries must be installed on the target system.
 
@@ -251,6 +249,8 @@ Creates a portable `target/appimage/Kosmokopy-0.1.0-x86_64.AppImage`.
 5. **Set exclusions** (optional) — use the picker buttons or type wildcard patterns (e.g. `*.log`, `tmp*`) and click "+ File Pattern" or "+ Dir Pattern"
 6. **Choose conflict handling** (optional) — select Skip (default), Overwrite, or Rename to control how filename collisions are resolved
 7. **Click Transfer**
+
+To see which version you are running, choose "About Kosmokopy" from the Kosmokopy menu in the menu bar (macOS) or from the menu button at the top right of the window (Linux), or run `kosmokopy --version`.
 
 ### Transfer Scenarios
 
@@ -276,6 +276,7 @@ Kosmokopy includes an external Python test suite that exercises the real Rust bi
 | `test_remote.py`     | Local→remote (SCP + rsync), remote→local (SCP + rsync), remote→remote relay (SCP + rsync), move-mode source deletion, conflict handling on remote, exclusions, strip-spaces, single-file remote upload/download, real source directory upload                                                                                                                                            |
 | `test_routes.py`     | Every behaviour below on all eight routes (local or remote source, local or remote destination, Standard or rsync): copy keeping folder structure, files-only mode, move, single-file source, second runs with Skip, Overwrite and Rename, two files with the same name in one files-only run, exclusions and their counts, and space stripping below the destination folder |
 | `test_logging.py`    | The transfer log on all eight routes: first and last lines, one line per file with its destination, size and SHA-256 checked against the real destination, excluded files and folders, moves, Skip/Rename/Overwrite, same-name clashes; plus failed files, an unusable log folder, one log per run, cancellation, unusual file names, and the default log folder |
+| `test_version.py`    | `kosmokopy --version` and the transfer log both report the version set in `Cargo.toml` |
 | `test_cancel.py`     | Graceful SIGINT cancellation — partial copy count, copied files intact, no errors, move-cancel preserves un-transferred sources, rsync cancel, cancel with exclusions, immediate cancel                                                                                                                                                                                                    |
 
 ### How It Works
@@ -341,6 +342,8 @@ The `--cli` flag runs the application headlessly (no GTK window). It accepts the
 ```
 kosmokopy --cli --src <dir> --dst <dir> [options]
 ```
+
+`kosmokopy --version` prints the version number and exits.
 
 | Flag                                   | Description                                                  |
 | -------------------------------------- | ------------------------------------------------------------ |
@@ -426,7 +429,7 @@ Add optional virus checking for files transferred from remote locations.
 
 **Dan Bright** — [dan@danbright.uk](mailto:dan@danbright.uk)
 
-This code was primarily authored using artificial intelligence (Claude Opus 4.6 model).
+The code in this application is written and maintained using the Claude Opus LLM, managed and overseen by Dan Bright.
 
 ## License
 
