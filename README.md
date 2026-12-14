@@ -117,7 +117,7 @@ Transfer files to or from remote machines, or between two remote machines, using
 - Hostnames must match entries in `~/.ssh/config`
 - Uses SSH connection multiplexing for performance
 - Creates remote directories automatically
-- Remote conflict detection checks existing files before transfer (skip, overwrite, or rename)
+- Remote conflict detection checks existing files before transfer (skip, overwrite, or rename), including files written earlier in the same run
 - Post-transfer SHA-256 hash verification ensures data integrity
 - Source files are deleted only after hash verification passes (move mode)
 - Both Standard (scp) and rsync methods are supported for all remote transfer directions
@@ -130,12 +130,40 @@ Transfer files to or from remote machines, or between two remote machines, using
 - Completion dialog with summary of copied, skipped, and excluded files
 - Detailed skip reasons (identical, already exists, different version)
 - Scrollable error list if any transfers fail
+- The completion dialog shows where the run's transfer log was written
+
+### Transfer Log
+
+Every run, whether started from the window or with `--cli`, writes a log file, so there is a lasting record of what was transferred, from where, to where, and what was left out. Each run gets its own file, named after the time it started (UTC), for example `kosmokopy_2026-12-14_134502Z_12345_1.jsonl`. Log files are kept in:
+
+- macOS: `~/Library/Logs/Kosmokopy/`
+- Linux: `$XDG_STATE_HOME/kosmokopy/` (normally `~/.local/state/kosmokopy/`)
+- or the folder named by the `KOSMOKOPY_LOG_DIR` environment variable, if it is set
+
+The log has one JSON object per line, and each line is written as soon as its event happens, so the log is complete up to the moment a run stops, even if the program crashes or a remote host drops the connection. Every line carries the time (UTC, as `time`) and the run's identifier (`run`). The lines come in this order:
+
+| `event`         | When                          | What it records                                                                                                                                                                                                 |
+| --------------- | ----------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `run_started` | First line                    | Kosmokopy version, window or command line, machine and user, `source` (or `source_files` for individual files), `destination`, copy or move, method, mode, the "If file already exists" choice, space stripping, and the exclusion patterns |
+| `excluded`    | Each excluded file or folder | `kind` (`file` or `folder`) and `path`; the files inside an excluded folder are not listed one by one                                                                                                     |
+| `file`        | Each source file              | `outcome` (`copied`, `moved`, `skipped` or `failed`), `source`, `destination` (the final path, after any `_1` renaming or space stripping), and where known `size`, `sha256`, `renamed_from`, `replaced_existing`, `note` and `reason` |
+| `run_ended`   | Last line                     | `status` (`finished`, `cancelled`, `error` or `interrupted`) and the totals; an `error` line also has a `message`                                                                                          |
+
+For example:
+
+```json
+{"time":"2026-12-14T13:45:02.118Z","run":"2026-12-14_134502Z_12345_1","event":"file","outcome":"copied","source":"server:/photos/2013/IMG 0001.jpg","destination":"/Volumes/Backup/2013/IMG0001.jpg","size":3182779,"sha256":"50d858e0985ecc7f60418aaf0cc5ab587f42c2570a884095a9e8ccacd0f6545c"}
+```
+
+Remote paths are written as `host:/path`. The `sha256` is the verified hash of the file at its destination. In move mode, a file that was copied and verified but whose source could not be deleted has outcome `copied` with a `reason`, and also counts as an error. A log with no `run_ended` line belongs to a run that was cut off, for example by a power failure.
+
+If the log file cannot be created, the run does not start and nothing is transferred. If the log stops being writable during a run, the run stops before the next file. The counts in the completion dialog and in the `--cli` output come from the same place as the log, so they always agree with it.
 
 ## Requirements
 
 ### Build Dependencies
 
-- Rust toolchain (edition 2021, Cargo 1.70+)
+- Rust toolchain (edition 2021, Cargo 1.74+)
 - GTK4 development libraries (>= 4.10)
 - `pkg-config`
 
@@ -245,6 +273,8 @@ Kosmokopy includes an external Python test suite that exercises the real Rust bi
 | `test_exclusions.py` | Exact directory and file exclusions, wildcard directory and file exclusions (`*`, `?`), combined exclusion rules, case-insensitive matching                                                                                                                                                                                                                                             |
 | `test_integrity.py`  | Byte-by-byte identity after copy, SHA-256 hash verification, empty & large binary files, move-mode source deletion, rsync integrity,**plus 30 negative/corruption tests** — single-byte flip, appended byte, truncation, content replacement, file deletion, empty↔nonempty swap, nested corruption, remote corruption (append/truncate/replace/delete), and hash-helper self-tests |
 | `test_remote.py`     | Local→remote (SCP + rsync), remote→local (SCP + rsync), remote→remote relay (SCP + rsync), move-mode source deletion, conflict handling on remote, exclusions, strip-spaces, single-file remote upload/download, real source directory upload                                                                                                                                            |
+| `test_routes.py`     | Every behaviour below on all eight routes (local or remote source, local or remote destination, Standard or rsync): copy keeping folder structure, files-only mode, move, single-file source, second runs with Skip, Overwrite and Rename, two files with the same name in one files-only run, exclusions and their counts, and space stripping below the destination folder |
+| `test_logging.py`    | The transfer log on all eight routes: first and last lines, one line per file with its destination, size and SHA-256 checked against the real destination, excluded files and folders, moves, Skip/Rename/Overwrite, same-name clashes; plus failed files, an unusable log folder, one log per run, cancellation, unusual file names, and the default log folder |
 | `test_cancel.py`     | Graceful SIGINT cancellation — partial copy count, copied files intact, no errors, move-cancel preserves un-transferred sources, rsync cancel, cancel with exclusions, immediate cancel                                                                                                                                                                                                    |
 
 ### How It Works
@@ -252,6 +282,10 @@ Kosmokopy includes an external Python test suite that exercises the real Rust bi
 Every test invokes `kosmokopy --cli` (the headless mode) via Python's `subprocess` module. The Rust binary performs the actual file operation and prints a JSON result. Python then inspects the destination filesystem (or remote host via SSH) to verify correctness — file existence, SHA-256 hash match, source deletion (for moves), and correct error handling.
 
 Remote tests use real SSH connections and are automatically **skipped** when the remote host environment variables are not set.
+
+During a test run, every transfer log goes to a temporary folder, never to your own log folder.
+
+Rust unit tests in `src/main.rs` (run with `cargo test`) cover the parts that are easier to check directly: JSON writing, UTC date and time conversion, handling a destination name already used earlier in a run, exclusion matching, file comparison, and the log's counting and line order.
 
 ### Negative / Corruption Tests
 
@@ -314,7 +348,7 @@ kosmokopy --cli --src <dir> --dst <dir> [options]
 | `--src-files <a,b,c>`                | Comma-separated list of individual source files              |
 | `--move`                             | Move instead of copy                                         |
 | `--conflict <skip\|overwrite\|rename>` | Conflict resolution strategy (default:`skip`)              |
-| `--strip-spaces`                     | Remove spaces from destination filenames and directory names |
+| `--strip-spaces`                     | Remove spaces from the names of the files and folders copied (the destination folder's own name is kept) |
 | `--mode <files\|folders>`             | Transfer mode (default:`folders`)                          |
 | `--method <standard\|rsync>`          | Transfer method (default:`standard`)                       |
 | `--exclude <pattern>`                | Exclusion pattern (repeatable)                               |
@@ -322,10 +356,12 @@ kosmokopy --cli --src <dir> --dst <dir> [options]
 Output is a single JSON line:
 
 ```json
-{"status":"finished","copied":3,"skipped":[],"excluded_files":0,"excluded_dirs":0,"errors":[]}
+{"status":"finished","copied":3,"skipped":[],"excluded_files":0,"excluded_dirs":0,"errors":[],"log":"/Users/me/Library/Logs/Kosmokopy/kosmokopy_2026-12-14_134502Z_12345_1.jsonl"}
 ```
 
 If cancelled via Ctrl+C, the status is `"cancelled"` and counts reflect work done before stopping.
+
+`log` is the path of the run's transfer log (see [Transfer Log](#transfer-log)); set `KOSMOKOPY_LOG_DIR` to choose its folder. If something stops the whole run (for example, the SSH connection fails), the output is `{"status":"error","message":"...","log":"..."}`, with `log` set to `null` if the log itself could not be created.
 
 ### Running the Tests
 
@@ -343,6 +379,9 @@ pipenv run python -m pytest tests/test_integrity.py -v
 
 # Run a specific test class
 pipenv run python -m pytest tests/test_exclusions.py::TestWildcardMatching -v
+
+# Run the Rust unit tests
+cargo test
 ```
 
 ### Enabling Remote Tests
@@ -393,6 +432,19 @@ This project is licensed under the **GNU General Public License v3.0** — see [
 All third-party dependency licenses (MIT, Apache-2.0, Unlicense) are bundled in [THIRD-PARTY-LICENSES.txt](THIRD-PARTY-LICENSES.txt).
 
 ## Changelog
+
+### 2026-12-14
+
+- **Added a transfer log**: every run, from the window or the command line, writes a log file recording its settings, each excluded file and folder, each source file (what happened to it, where it went, its size and SHA-256), and the totals; see [Transfer Log](#transfer-log). The completion dialog and the `--cli` output give the log's path
+- **Fixed same-name files overwriting each other on remote destinations**: in "Files only" mode, when two source files with the same name went to a remote host in one run, the second silently replaced the first, whatever "If file already exists" was set to. It is now skipped, renamed, or (only with Overwrite) overwritten, as on local destinations
+- **Fixed downloading a single remote file**: a single file (`host:/path/file`) downloaded to this machine was written to the same path as on the remote host instead of into the destination folder
+- **Fixed "Strip spaces" with remote destinations**: spaces were also removed from the destination folder typed in, so files went to a different folder (`/media/My Photos` became `/media/MyPhotos`). Now only the names of the files and folders copied lose their spaces
+- **Excluded folders on remote sources are counted one by one**: each excluded folder now counts once, as for local sources; before, folders with the same name in different places counted once between them
+- **Local moves between disks**: when a file is copied and verified but its source cannot be deleted, it now counts as copied and as an error, as on every other route
+- **Remote to local rsync now checks that rsync is installed** before starting, as the other rsync routes do
+- **Simplified the transfer code**: the seven transfer routines are now four (one for each mix of local or remote source and destination), each handling both Standard and rsync, and every file's outcome is counted and logged in one place
+- **Added `test_routes.py` and `test_logging.py`, and Rust unit tests**: each behaviour is now tested on all eight routes, and the log is checked against what actually reached the destination
+- **Test runs start the program once before testing**: on macOS the first launch of a new build is slow, which made a cancellation test fail on the first run after a build
 
 ### 2026-02-20
 
