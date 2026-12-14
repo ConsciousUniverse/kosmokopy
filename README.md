@@ -91,6 +91,7 @@ In **Move** mode, the source file is deleted after a successful transfer (or imm
 - If the hash comparison fails, the corrupt remote copy is removed and the original is retained
 - Source files are **never** deleted during a move unless the hash verification passes
 - For rsync, this SHA-256 check is performed in addition to rsync's built-in `--checksum` verification
+- If connection to the remote host fails, the reason for failure, including status codes, is clearly displayed to the user
 
 ### SSH Remote Transfers
 
@@ -377,6 +378,10 @@ A timestamped report file is automatically generated after every test run and sa
 - Complete list of all passed and skipped tests
 
 Report filenames follow the pattern `report_YYYY-MM-DD_HHMMSS.txt`.
+
+## To Do
+
+Add optional virus checking for files transferred from remote locations.
 
 ## Author
 
