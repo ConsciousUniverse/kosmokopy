@@ -5,15 +5,16 @@
 // This code was primarily authored using artificial intelligence
 // (Claude Opus 4.6 model).
 
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::fs;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc};
 use std::thread;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use std::collections::HashSet;
 
@@ -78,32 +79,17 @@ fn main() -> glib::ExitCode {
 ///   kosmokopy --cli [OPTIONS]
 ///
 /// Helper to emit CLI JSON result and return an exit code.
-fn cli_output_json(
-    status: &str,
-    copied: usize,
-    skipped: &[String],
-    excluded_files: usize,
-    excluded_dirs: usize,
-    errors: &[String],
-) -> i32 {
-    let skipped_json: Vec<String> = skipped
-        .iter()
-        .map(|s| format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\"")))
-        .collect();
-    let errors_json: Vec<String> = errors
-        .iter()
-        .map(|s| format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\"")))
-        .collect();
-    println!(
-        "{{\"status\":\"{}\",\"copied\":{},\"skipped\":[{}],\"excluded_files\":{},\"excluded_dirs\":{},\"errors\":[{}]}}",
-        status,
-        copied,
-        skipped_json.join(","),
-        excluded_files,
-        excluded_dirs,
-        errors_json.join(","),
-    );
-    if !errors.is_empty() { 2 } else { 0 }
+fn cli_output_json(status: &str, s: &RunSummary) -> i32 {
+    let mut j = JsonLine::new();
+    j.text("status", status)
+        .number("copied", s.copied as u64)
+        .list("skipped", &s.skipped)
+        .number("excluded_files", s.excluded_files as u64)
+        .number("excluded_dirs", s.excluded_dirs as u64)
+        .list("errors", &s.errors)
+        .text_or_null("log", s.log.as_deref());
+    println!("{}", j.finish());
+    if !s.errors.is_empty() { 2 } else { 0 }
 }
 
 /// Required:
@@ -228,64 +214,31 @@ fn run_cli(args: &[String]) -> i32 {
         });
     }
 
-    let src_is_remote = matches!(&source_sel, SourceSelection::Remote(_, _));
-    let (dst_host, dest_path) = parse_destination(&dst);
+    let job = TransferJob {
+        source: source_sel,
+        destination: dst,
+        settings: Settings {
+            do_move,
+            conflict_mode,
+            strip_spaces,
+            transfer_mode,
+            method: transfer_method,
+        },
+        patterns,
+    };
+    run_transfer(job, "command line", cancel_flag, tx);
 
-    match (src_is_remote, dst_host, transfer_method) {
-        (true, Some(dhost), TransferMethod::Standard) => {
-            if let SourceSelection::Remote(shost, spath) = &source_sel {
-                run_remote_to_remote_worker(
-                    shost, spath, &dhost, &dest_path, do_move, conflict_mode,
-                    strip_spaces, transfer_mode, &patterns, cancel_flag.clone(), tx,
-                );
-            }
-        }
-        (true, Some(dhost), TransferMethod::Rsync) => {
-            if let SourceSelection::Remote(shost, spath) = &source_sel {
-                run_remote_to_remote_rsync_worker(
-                    shost, spath, &dhost, &dest_path, do_move, conflict_mode,
-                    strip_spaces, transfer_mode, &patterns, cancel_flag.clone(), tx,
-                );
-            }
-        }
-        (true, None, method) => {
-            if let SourceSelection::Remote(shost, spath) = &source_sel {
-                run_remote_to_local_worker(
-                    shost, spath, &dest_path, do_move, conflict_mode,
-                    strip_spaces, transfer_mode, &patterns, method, cancel_flag.clone(), tx,
-                );
-            }
-        }
-        (false, Some(host), TransferMethod::Standard) => run_remote_worker(
-            source_sel, &host, &dest_path, do_move, conflict_mode,
-            strip_spaces, transfer_mode, &patterns, cancel_flag.clone(), tx,
-        ),
-        (false, Some(host), TransferMethod::Rsync) => run_remote_rsync_worker(
-            source_sel, &host, &dest_path, do_move, conflict_mode,
-            strip_spaces, transfer_mode, &patterns, cancel_flag.clone(), tx,
-        ),
-        (false, None, TransferMethod::Rsync) => run_local_rsync_worker(
-            source_sel, dest_path, do_move, conflict_mode,
-            strip_spaces, transfer_mode, &patterns, cancel_flag.clone(), tx,
-        ),
-        (false, None, TransferMethod::Standard) => run_worker(
-            source_sel, dest_path, do_move, conflict_mode,
-            strip_spaces, transfer_mode, &patterns, cancel_flag.clone(), tx,
-        ),
-    }
-
-    // Collect results from the worker
+    // Collect results from the transfer
     for msg in rx {
         match msg {
-            WorkerMsg::Finished { copied, skipped, excluded_files, excluded_dirs, errors } => {
-                return cli_output_json("finished", copied, &skipped, excluded_files, excluded_dirs, &errors);
-            }
-            WorkerMsg::Cancelled { copied, skipped, excluded_files, excluded_dirs, errors } => {
-                return cli_output_json("cancelled", copied, &skipped, excluded_files, excluded_dirs, &errors);
-            }
-            WorkerMsg::Error(e) => {
-                let escaped = e.replace('\\', "\\\\").replace('"', "\\\"");
-                println!("{{\"status\":\"error\",\"message\":\"{}\"}}", escaped);
+            WorkerMsg::Finished(summary) => return cli_output_json("finished", &summary),
+            WorkerMsg::Cancelled(summary) => return cli_output_json("cancelled", &summary),
+            WorkerMsg::Error { message, log } => {
+                let mut j = JsonLine::new();
+                j.text("status", "error")
+                    .text("message", &message)
+                    .text_or_null("log", log.as_deref());
+                println!("{}", j.finish());
                 return 1;
             }
             WorkerMsg::Progress { .. } => {
@@ -298,29 +251,90 @@ fn run_cli(args: &[String]) -> i32 {
     1
 }
 
-// ── Messages from worker thread to UI ──────────────────────────────────
+// -- Running a transfer --------------------------------------------------------
 
+/// How a run treats files: copy or move, what to do when a file is already at
+/// the destination, whether to strip spaces, folder structure, and method.
+#[derive(Clone, Copy)]
+struct Settings {
+    do_move: bool,
+    conflict_mode: ConflictMode,
+    strip_spaces: bool,
+    transfer_mode: TransferMode,
+    method: TransferMethod,
+}
+
+/// Everything one run needs, as chosen in the window or on the command line.
+struct TransferJob {
+    source: SourceSelection,
+    /// The destination as typed: a local path or host:/path.
+    destination: String,
+    settings: Settings,
+    patterns: Vec<String>,
+}
+
+/// What a run reports when it ends: the counts and messages for the window or
+/// the command line, and where its log was written.
+struct RunSummary {
+    copied: usize,
+    skipped: Vec<String>,
+    excluded_files: usize,
+    excluded_dirs: usize,
+    errors: Vec<String>,
+    log: Option<String>,
+}
+
+/// Messages from the transfer thread to the window or the command line.
 enum WorkerMsg {
     Progress {
         done: usize,
         total: usize,
         file: String,
     },
-    Finished {
-        copied: usize,
-        skipped: Vec<String>,
-        excluded_files: usize,
-        excluded_dirs: usize,
-        errors: Vec<String>,
+    Finished(RunSummary),
+    Cancelled(RunSummary),
+    Error {
+        message: String,
+        log: Option<String>,
     },
-    Cancelled {
-        copied: usize,
-        skipped: Vec<String>,
-        excluded_files: usize,
-        excluded_dirs: usize,
-        errors: Vec<String>,
-    },
-    Error(String),
+}
+
+/// Open the run's log, then hand the work to the routine for this kind of
+/// source and destination (each on this machine or a remote host).
+fn run_transfer(job: TransferJob, interface: &str, cancel_flag: Arc<AtomicBool>, tx: mpsc::Sender<WorkerMsg>) {
+    let log_dir = transfer_log_dir();
+    let mut rec = match TransferLog::start(&log_dir, &job, interface, tx.clone()) {
+        Ok(rec) => rec,
+        Err(e) => {
+            let _ = tx.send(WorkerMsg::Error {
+                message: format!(
+                    "Could not write the transfer log in {}: {}. Nothing was transferred.",
+                    log_dir.display(),
+                    e
+                ),
+                log: None,
+            });
+            return;
+        }
+    };
+
+    let s = job.settings;
+    let (dst_host, dst_path) = parse_destination(&job.destination);
+    match (&job.source, dst_host) {
+        (SourceSelection::Remote(src_host, src_path), Some(dst_host)) => run_remote_to_remote_worker(
+            src_host, src_path, &dst_host, &dst_path, s, &job.patterns, &cancel_flag, &mut rec,
+        ),
+        (SourceSelection::Remote(src_host, src_path), None) => run_remote_to_local_worker(
+            src_host, src_path, &dst_path, s, &job.patterns, &cancel_flag, &mut rec,
+        ),
+        (source, Some(dst_host)) => run_local_to_remote_worker(
+            source, &dst_host, &dst_path, s, &job.patterns, &cancel_flag, &mut rec,
+        ),
+        (source, None) => run_local_to_local_worker(
+            source, &dst_path, s, &job.patterns, &cancel_flag, &mut rec,
+        ),
+    }
+    rec.end_if_still_open();
 }
 
 // ── UI construction ────────────────────────────────────────────────────
@@ -855,59 +869,21 @@ fn build_ui(app: &Application) {
             // Channel for worker → UI communication
             let (tx, rx) = mpsc::channel::<WorkerMsg>();
 
-            // Spawn worker thread
-            let dst_clone = dst.clone();
+            // Run the transfer on its own thread
+            let job = TransferJob {
+                source: source_sel,
+                destination: dst.clone(),
+                settings: Settings {
+                    do_move,
+                    conflict_mode,
+                    strip_spaces,
+                    transfer_mode,
+                    method: transfer_method,
+                },
+                patterns,
+            };
             let cancel_flag_w = cancel_flag.clone();
-            thread::spawn(move || {
-                let (dst_host, dest_path) = parse_destination(&dst_clone);
-                let src_is_remote = matches!(&source_sel, SourceSelection::Remote(_, _));
-                match (src_is_remote, dst_host, transfer_method) {
-                    // Remote source → remote destination
-                    (true, Some(dhost), TransferMethod::Standard) => {
-                        if let SourceSelection::Remote(shost, spath) = &source_sel {
-                            run_remote_to_remote_worker(
-                                shost, &spath, &dhost, &dest_path, do_move, conflict_mode,
-                                strip_spaces, transfer_mode, &patterns, cancel_flag_w, tx,
-                            );
-                        }
-                    }
-                    (true, Some(dhost), TransferMethod::Rsync) => {
-                        if let SourceSelection::Remote(shost, spath) = &source_sel {
-                            run_remote_to_remote_rsync_worker(
-                                shost, &spath, &dhost, &dest_path, do_move, conflict_mode,
-                                strip_spaces, transfer_mode, &patterns, cancel_flag_w, tx,
-                            );
-                        }
-                    }
-                    // Remote source → local destination
-                    (true, None, transfer_method) => {
-                        if let SourceSelection::Remote(shost, spath) = &source_sel {
-                            run_remote_to_local_worker(
-                                shost, &spath, &dest_path, do_move, conflict_mode,
-                                strip_spaces, transfer_mode, &patterns, transfer_method, cancel_flag_w, tx,
-                            );
-                        }
-                    }
-                    // Local source → remote destination
-                    (false, Some(host), TransferMethod::Standard) => run_remote_worker(
-                        source_sel, &host, &dest_path, do_move, conflict_mode,
-                        strip_spaces, transfer_mode, &patterns, cancel_flag_w, tx,
-                    ),
-                    (false, Some(host), TransferMethod::Rsync) => run_remote_rsync_worker(
-                        source_sel, &host, &dest_path, do_move, conflict_mode,
-                        strip_spaces, transfer_mode, &patterns, cancel_flag_w, tx,
-                    ),
-                    // Local source → local destination
-                    (false, None, TransferMethod::Rsync) => run_local_rsync_worker(
-                        source_sel, dest_path, do_move, conflict_mode,
-                        strip_spaces, transfer_mode, &patterns, cancel_flag_w, tx,
-                    ),
-                    (false, None, TransferMethod::Standard) => run_worker(
-                        source_sel, dest_path, do_move, conflict_mode,
-                        strip_spaces, transfer_mode, &patterns, cancel_flag_w, tx,
-                    ),
-                }
-            });
+            thread::spawn(move || run_transfer(job, "window", cancel_flag_w, tx));
 
             // Poll for messages on the glib main loop
             let progress_bar_c = progress_bar.clone();
@@ -934,13 +910,14 @@ fn build_ui(app: &Application) {
                             progress_bar_c
                                 .set_text(Some(&format!("{}/{} — {}", done, total, filename)));
                         }
-                        WorkerMsg::Finished {
+                        WorkerMsg::Finished(RunSummary {
                             copied,
                             skipped,
                             excluded_files,
                             excluded_dirs,
                             errors,
-                        } => {
+                            log,
+                        }) => {
                             progress_bar_c.set_fraction(1.0);
                             let verb = if do_move { "Moved" } else { "Copied" };
                             let mut excl_parts = Vec::new();
@@ -985,11 +962,11 @@ fn build_ui(app: &Application) {
                                 all_notes.push(format!("Errors ({}):", errors.len()));
                                 all_notes.extend(errors);
                             }
-                            show_result_dialog(&window_c, title, &summary, &all_notes);
+                            show_result_dialog(&window_c, title, &with_log_path(&summary, &log), &all_notes);
 
                             return glib::ControlFlow::Break;
                         }
-                        WorkerMsg::Error(e) => {
+                        WorkerMsg::Error { message: e, log } => {
                             progress_bar_c.set_fraction(0.0);
                             progress_bar_c.set_text(Some("Error"));
                             status_label_c.set_text(&e);
@@ -999,17 +976,18 @@ fn build_ui(app: &Application) {
                             btn_cancel_c.set_label("Cancel");
                             *running_c.borrow_mut() = false;
 
-                            show_result_dialog(&window_c, "Error", &e, &[]);
+                            show_result_dialog(&window_c, "Error", &with_log_path(&e, &log), &[]);
 
                             return glib::ControlFlow::Break;
                         }
-                        WorkerMsg::Cancelled {
+                        WorkerMsg::Cancelled(RunSummary {
                             copied,
                             skipped,
                             excluded_files,
                             excluded_dirs,
                             errors,
-                        } => {
+                            log,
+                        }) => {
                             let verb = if do_move { "Moved" } else { "Copied" };
                             let mut excl_parts = Vec::new();
                             if excluded_files > 0 {
@@ -1044,7 +1022,7 @@ fn build_ui(app: &Application) {
                                 all_notes.push(format!("Errors ({}):", errors.len()));
                                 all_notes.extend(errors);
                             }
-                            show_result_dialog(&window_c, "Cancelled", &summary, &all_notes);
+                            show_result_dialog(&window_c, "Cancelled", &with_log_path(&summary, &log), &all_notes);
 
                             return glib::ControlFlow::Break;
                         }
@@ -1077,6 +1055,15 @@ fn dir_row_editable(label_text: &str) -> (GtkBox, Button, Entry) {
     row.append(&btn);
 
     (row, btn, entry)
+}
+
+
+/// The summary text for the result dialog, with where the run's log was written.
+fn with_log_path(summary: &str, log: &Option<String>) -> String {
+    match log {
+        Some(path) => format!("{}\n\nLog: {}", summary, path),
+        None => summary.to_string(),
+    }
 }
 
 // ── Helper: result dialog with scrollable error list ───────────────────
@@ -1853,888 +1840,112 @@ fn wildcard_match_inner(pattern: &[char], name: &[char]) -> bool {
     }
 }
 
-// ── File collection (shared by local & remote workers) ─────────────────
+// -- Exclusion patterns -----------------------------------------------------
 
-fn collect_files(
-    source: &SourceSelection,
-    patterns: &[String],
-) -> Result<(Vec<PathBuf>, usize, usize), String> {
-    match source {
-        SourceSelection::None => Err("No source selected.".to_string()),
-        SourceSelection::Remote(_, _) => Err("Remote source uses its own file listing.".to_string()),
-        SourceSelection::Files(paths) => Ok((paths.clone(), 0, 0)),
-        SourceSelection::Directory(src_dir) => {
-            // Exact directory exclusions: "/dirname"
-            let excluded_dirs: HashSet<String> = patterns
+/// The exclusion patterns, sorted by kind. "/name" excludes folders with that
+/// exact name, "name" excludes files with that exact name, "~/pattern"
+/// excludes folders whose names match a wildcard pattern, and "~pattern"
+/// excludes files whose names match one.
+struct Exclusions {
+    dirs: HashSet<String>,
+    files: HashSet<String>,
+    wildcard_dirs: Vec<String>,
+    wildcard_files: Vec<String>,
+}
+
+impl Exclusions {
+    fn parse(patterns: &[String]) -> Self {
+        Exclusions {
+            dirs: patterns
                 .iter()
                 .filter(|p| p.starts_with('/') && !p.starts_with("~/"))
                 .map(|p| p.trim_start_matches('/').to_string())
-                .collect();
-            // Exact file exclusions: "filename"
-            let excluded_files: HashSet<String> = patterns
+                .collect(),
+            files: patterns
                 .iter()
                 .filter(|p| !p.starts_with('/') && !p.starts_with('~'))
                 .cloned()
-                .collect();
-            // Wildcard directory patterns: "~/pattern" → "pattern"
-            let wildcard_dirs: Vec<String> = patterns
+                .collect(),
+            wildcard_dirs: patterns
                 .iter()
                 .filter(|p| p.starts_with("~/"))
                 .map(|p| p[2..].to_string())
-                .collect();
-            // Wildcard file patterns: "~pattern" (but not "~/...")
-            let wildcard_files: Vec<String> = patterns
+                .collect(),
+            wildcard_files: patterns
                 .iter()
                 .filter(|p| p.starts_with('~') && !p.starts_with("~/"))
                 .map(|p| p[1..].to_string())
-                .collect();
+                .collect(),
+        }
+    }
 
-            let src_dir = src_dir.clone();
-            let mut collected = Vec::new();
-            let mut excluded_file_count = 0usize;
-            let excluded_dir_count = Cell::new(0usize);
-            for entry in WalkDir::new(&src_dir).into_iter().filter_entry(|e| {
-                if e.path() == src_dir.as_path() {
+    fn dir_excluded(&self, name: &str) -> bool {
+        self.dirs.contains(name) || self.wildcard_dirs.iter().any(|pat| wildcard_matches(pat, name))
+    }
+
+    fn file_excluded(&self, name: &str) -> bool {
+        self.files.contains(name) || self.wildcard_files.iter().any(|pat| wildcard_matches(pat, name))
+    }
+}
+
+// -- Collecting the source files ----------------------------------------------
+
+/// The files a run will transfer, and the files and folders the exclusion
+/// patterns left out (as paths, so the log can name them).
+struct Collected<T> {
+    files: Vec<T>,
+    excluded_files: Vec<String>,
+    excluded_dirs: Vec<String>,
+}
+
+fn collect_files(source: &SourceSelection, patterns: &[String]) -> Result<Collected<PathBuf>, String> {
+    match source {
+        SourceSelection::None => Err("No source selected.".to_string()),
+        SourceSelection::Remote(_, _) => Err("Remote source uses its own file listing.".to_string()),
+        SourceSelection::Files(paths) => Ok(Collected {
+            files: paths.clone(),
+            excluded_files: Vec::new(),
+            excluded_dirs: Vec::new(),
+        }),
+        SourceSelection::Directory(src_dir) => {
+            let exclusions = Exclusions::parse(patterns);
+            let excluded_dirs = RefCell::new(Vec::new());
+            let mut files = Vec::new();
+            let mut excluded_files = Vec::new();
+            let walker = WalkDir::new(src_dir).into_iter().filter_entry(|e| {
+                if e.path() == src_dir.as_path() || !e.file_type().is_dir() {
                     return true;
                 }
-                if e.file_type().is_dir() {
-                    let name = e.file_name().to_string_lossy().to_string();
-                    if excluded_dirs.contains(&name) {
-                        excluded_dir_count.set(excluded_dir_count.get() + 1);
-                        return false;
-                    }
-                    if wildcard_dirs.iter().any(|pat| wildcard_matches(pat, &name)) {
-                        excluded_dir_count.set(excluded_dir_count.get() + 1);
-                        return false;
-                    }
-                    return true;
+                if exclusions.dir_excluded(&e.file_name().to_string_lossy()) {
+                    excluded_dirs.borrow_mut().push(e.path().display().to_string());
+                    return false;
                 }
                 true
-            }) {
-                match entry {
-                    Ok(e) if e.file_type().is_file() => {
-                        let name = e.file_name().to_string_lossy().to_string();
-                        if excluded_files.contains(&name)
-                            || wildcard_files.iter().any(|pat| wildcard_matches(pat, &name))
-                        {
-                            excluded_file_count += 1;
-                        } else {
-                            collected.push(e.into_path());
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            Ok((collected, excluded_file_count, excluded_dir_count.get()))
-        }
-    }
-}
-
-// ── Worker thread (local) ──────────────────────────────────────────────
-
-fn run_worker(
-    source: SourceSelection,
-    dst: String,
-    do_move: bool,
-    conflict_mode: ConflictMode,
-    strip_spaces: bool,
-    transfer_mode: TransferMode,
-    patterns: &[String],
-    cancel_flag: Arc<AtomicBool>,
-    tx: mpsc::Sender<WorkerMsg>,
-) {
-    let dst_path = PathBuf::from(&dst);
-
-    // Create destination directory if it doesn't exist
-    if !dst_path.exists() {
-        if let Err(e) = fs::create_dir_all(&dst_path) {
-            let _ = tx.send(WorkerMsg::Error(format!(
-                "Failed to create destination directory: {}",
-                e
-            )));
-            return;
-        }
-    }
-
-    // Collect the files to process
-    let (files, excluded_files, excluded_dirs) = match collect_files(&source, patterns) {
-        Ok(v) => v,
-        Err(e) => {
-            let _ = tx.send(WorkerMsg::Error(e));
-            return;
-        }
-    };
-
-    let total = files.len();
-    if total == 0 {
-        let _ = tx.send(WorkerMsg::Finished {
-            copied: 0,
-            skipped: vec![],
-            excluded_files,
-            excluded_dirs,
-            errors: vec![],
-        });
-        return;
-    }
-
-    // Determine the source directory (only relevant for "Folders and files" mode)
-    let src_dir = match &source {
-        SourceSelection::Directory(d) => Some(d.clone()),
-        _ => None,
-    };
-
-    let mut copied = 0usize;
-    let mut skipped: Vec<String> = Vec::new();
-    let mut errors: Vec<String> = Vec::new();
-
-    for (i, file_path) in files.iter().enumerate() {
-        if cancel_flag.load(Ordering::SeqCst) {
-            let _ = tx.send(WorkerMsg::Cancelled {
-                copied,
-                skipped,
-                excluded_files,
-                excluded_dirs,
-                errors,
             });
-            return;
-        }
-        // Build destination path based on source type and transfer mode
-        let dest_file = match (&src_dir, transfer_mode) {
-            // Directory source + "Folders and files": preserve directory structure
-            (Some(sd), TransferMode::FoldersAndFiles) => match file_path.strip_prefix(sd) {
-                Ok(rel) => {
-                    let root = sd.file_name().unwrap_or(sd.as_os_str());
-                    dst_path.join(root).join(rel)
-                }
-                Err(_) => {
-                    skipped.push(format!("{}: outside source directory", file_path.display()));
+            for entry in walker.flatten() {
+                if !entry.file_type().is_file() {
                     continue;
                 }
-            },
-            // Directory source + "Files only": flat copy (just the filename)
-            // Individual files: always flat copy
-            _ => {
-                let fname = match file_path.file_name() {
-                    Some(f) => f,
-                    None => {
-                        skipped.push(format!("{}: no filename", file_path.display()));
-                        continue;
-                    }
-                };
-                dst_path.join(fname)
-            }
-        };
-
-        // Strip spaces from the destination path components if requested
-        let mut dest_file = if strip_spaces {
-            strip_spaces_from_path(&dst_path, &dest_file)
-        } else {
-            dest_file
-        };
-
-        // Create parent directory in destination
-        if let Some(parent) = dest_file.parent() {
-            if let Err(e) = fs::create_dir_all(parent) {
-                errors.push(format!("{}: {}", file_path.display(), e));
-                continue;
-            }
-        }
-
-        // Check if destination already exists
-        if dest_file.exists() {
-            match files_are_identical(file_path, &dest_file) {
-                Ok(true) => {
-                    // Destination is already identical — no copy needed
-                    if do_move {
-                        // Just delete the source
-                        if let Err(e) = fs::remove_file(file_path) {
-                            errors.push(format!("{}: identical at destination but failed to delete source: {}", file_path.display(), e));
-                        } else {
-                            copied += 1;
-                        }
-                    } else {
-                        skipped.push(format!("{}: identical at destination", file_path.display()));
-                    }
-                    let _ = tx.send(WorkerMsg::Progress {
-                        done: i + 1,
-                        total,
-                        file: file_path.to_string_lossy().to_string(),
-                    });
-                    continue;
-                }
-                Ok(false) => {
-                    match conflict_mode {
-                        ConflictMode::Skip => {
-                            skipped.push(format!("{}: different version exists at destination", file_path.display()));
-                            let _ = tx.send(WorkerMsg::Progress {
-                                done: i + 1,
-                                total,
-                                file: file_path.to_string_lossy().to_string(),
-                            });
-                            continue;
-                        }
-                        ConflictMode::Rename => {
-                            dest_file = find_unique_local_path(&dest_file);
-                        }
-                        ConflictMode::Overwrite => {
-                            // fall through to overwrite
-                        }
-                    }
-                }
-                Err(e) => {
-                    errors.push(format!("{}: could not compare with destination: {}", file_path.display(), e));
-                    let _ = tx.send(WorkerMsg::Progress {
-                        done: i + 1,
-                        total,
-                        file: file_path.to_string_lossy().to_string(),
-                    });
-                    continue;
+                if exclusions.file_excluded(&entry.file_name().to_string_lossy()) {
+                    excluded_files.push(entry.path().display().to_string());
+                } else {
+                    files.push(entry.into_path());
                 }
             }
-        }
-
-        let result = if do_move {
-            // Try rename first (instant pointer change on same filesystem)
-            match fs::rename(file_path, &dest_file) {
-                Ok(()) => Ok(()),
-                Err(_) => {
-                    // Cross-device: copy + verify + delete original
-                    match fs::copy(file_path, &dest_file) {
-                        Ok(_) => match files_are_identical(file_path, &dest_file) {
-                            Ok(true) => fs::remove_file(file_path),
-                            Ok(false) => {
-                                let _ = fs::remove_file(&dest_file);
-                                Err(std::io::Error::new(
-                                    std::io::ErrorKind::Other,
-                                    "integrity check failed — original retained",
-                                ))
-                            }
-                            Err(e) => Err(std::io::Error::new(
-                                std::io::ErrorKind::Other,
-                                format!("verification error (original retained): {}", e),
-                            )),
-                        },
-                        Err(e) => Err(e),
-                    }
-                }
-            }
-        } else {
-            // Copy + verify
-            match fs::copy(file_path, &dest_file) {
-                Ok(_) => match files_are_identical(file_path, &dest_file) {
-                    Ok(true) => Ok(()),
-                    Ok(false) => {
-                        let _ = fs::remove_file(&dest_file);
-                        Err(std::io::Error::new(
-                            std::io::ErrorKind::Other,
-                            "integrity check failed — copy removed",
-                        ))
-                    }
-                    Err(e) => Err(std::io::Error::new(
-                        std::io::ErrorKind::Other,
-                        format!("verification error: {}", e),
-                    )),
-                },
-                Err(e) => Err(e),
-            }
-        };
-
-        match result {
-            Ok(()) => copied += 1,
-            Err(e) => errors.push(format!("{}: {}", file_path.display(), e)),
-        }
-
-        let _ = tx.send(WorkerMsg::Progress {
-            done: i + 1,
-            total,
-            file: file_path.to_string_lossy().to_string(),
-        });
-    }
-
-    let _ = tx.send(WorkerMsg::Finished {
-        copied,
-        skipped,
-        excluded_files,
-        excluded_dirs,
-        errors,
-    });
-}
-
-// ── Worker thread (local via rsync) ────────────────────────────────────
-
-fn run_local_rsync_worker(
-    source: SourceSelection,
-    dst: String,
-    do_move: bool,
-    conflict_mode: ConflictMode,
-    strip_spaces: bool,
-    transfer_mode: TransferMode,
-    patterns: &[String],
-    cancel_flag: Arc<AtomicBool>,
-    tx: mpsc::Sender<WorkerMsg>,
-) {
-    let dst_path = PathBuf::from(&dst);
-
-    // Check that rsync is available
-    match Command::new("rsync").arg("--version").output() {
-        Ok(o) if o.status.success() => {}
-        _ => {
-            let _ = tx.send(WorkerMsg::Error(
-                "rsync is not installed or not found in PATH".to_string(),
-            ));
-            return;
-        }
-    }
-
-    // Create destination directory if it doesn't exist
-    if !dst_path.exists() {
-        if let Err(e) = fs::create_dir_all(&dst_path) {
-            let _ = tx.send(WorkerMsg::Error(format!(
-                "Failed to create destination directory: {}",
-                e
-            )));
-            return;
-        }
-    }
-
-    // Collect the files to process
-    let (files, excluded_files, excluded_dirs) = match collect_files(&source, patterns) {
-        Ok(v) => v,
-        Err(e) => {
-            let _ = tx.send(WorkerMsg::Error(e));
-            return;
-        }
-    };
-
-    let total = files.len();
-    if total == 0 {
-        let _ = tx.send(WorkerMsg::Finished {
-            copied: 0,
-            skipped: vec![],
-            excluded_files,
-            excluded_dirs,
-            errors: vec![],
-        });
-        return;
-    }
-
-    let src_dir = match &source {
-        SourceSelection::Directory(d) => Some(d.clone()),
-        _ => None,
-    };
-
-    let mut copied = 0usize;
-    let mut skipped: Vec<String> = Vec::new();
-    let mut errors: Vec<String> = Vec::new();
-
-    for (i, file_path) in files.iter().enumerate() {
-        if cancel_flag.load(Ordering::SeqCst) {
-            let _ = tx.send(WorkerMsg::Cancelled {
-                copied,
-                skipped,
+            Ok(Collected {
+                files,
                 excluded_files,
-                excluded_dirs,
-                errors,
-            });
-            return;
-        }
-        // Build destination path
-        let dest_file = match (&src_dir, transfer_mode) {
-            (Some(sd), TransferMode::FoldersAndFiles) => match file_path.strip_prefix(sd) {
-                Ok(rel) => {
-                    let root = sd.file_name().unwrap_or(sd.as_os_str());
-                    dst_path.join(root).join(rel)
-                }
-                Err(_) => {
-                    skipped.push(format!("{}: outside source directory", file_path.display()));
-                    continue;
-                }
-            },
-            _ => {
-                let fname = match file_path.file_name() {
-                    Some(f) => f,
-                    None => {
-                        skipped.push(format!("{}: no filename", file_path.display()));
-                        continue;
-                    }
-                };
-                dst_path.join(fname)
-            }
-        };
-
-        // Strip spaces if requested
-        let mut dest_file = if strip_spaces {
-            strip_spaces_from_path(&dst_path, &dest_file)
-        } else {
-            dest_file
-        };
-
-        // Create parent directory
-        if let Some(parent) = dest_file.parent() {
-            if let Err(e) = fs::create_dir_all(parent) {
-                errors.push(format!("{}: {}", file_path.display(), e));
-                continue;
-            }
-        }
-
-        // Check if destination already exists
-        if dest_file.exists() {
-            match files_are_identical(file_path, &dest_file) {
-                Ok(true) => {
-                    if do_move {
-                        if let Err(e) = fs::remove_file(file_path) {
-                            errors.push(format!(
-                                "{}: identical at destination but failed to delete source: {}",
-                                file_path.display(),
-                                e
-                            ));
-                        } else {
-                            copied += 1;
-                        }
-                    } else {
-                        skipped.push(format!("{}: identical at destination", file_path.display()));
-                    }
-                    let _ = tx.send(WorkerMsg::Progress {
-                        done: i + 1,
-                        total,
-                        file: file_path.to_string_lossy().to_string(),
-                    });
-                    continue;
-                }
-                Ok(false) => {
-                    match conflict_mode {
-                        ConflictMode::Skip => {
-                            skipped.push(format!(
-                                "{}: different version exists at destination",
-                                file_path.display()
-                            ));
-                            let _ = tx.send(WorkerMsg::Progress {
-                                done: i + 1,
-                                total,
-                                file: file_path.to_string_lossy().to_string(),
-                            });
-                            continue;
-                        }
-                        ConflictMode::Rename => {
-                            dest_file = find_unique_local_path(&dest_file);
-                        }
-                        ConflictMode::Overwrite => {
-                            // fall through to overwrite
-                        }
-                    }
-                }
-                Err(e) => {
-                    errors.push(format!(
-                        "{}: could not compare with destination: {}",
-                        file_path.display(),
-                        e
-                    ));
-                    let _ = tx.send(WorkerMsg::Progress {
-                        done: i + 1,
-                        total,
-                        file: file_path.to_string_lossy().to_string(),
-                    });
-                    continue;
-                }
-            }
-        }
-
-        // For move on the same filesystem, try rename first (atomic, no copy needed)
-        if do_move {
-            if let Ok(()) = fs::rename(file_path, &dest_file) {
-                copied += 1;
-                let _ = tx.send(WorkerMsg::Progress {
-                    done: i + 1,
-                    total,
-                    file: file_path.to_string_lossy().to_string(),
-                });
-                continue;
-            }
-            // rename failed (cross-device) — fall through to rsync
-        }
-
-        // Transfer via rsync with checksum verification
-        let rsync_result = Command::new("rsync")
-            .args(["-a", "--checksum"])
-            .arg(file_path)
-            .arg(&dest_file)
-            .status();
-
-        match rsync_result {
-            Ok(s) if s.success() => {
-                // rsync --checksum verifies during transfer; also do a full
-                // byte-by-byte comparison for defense in depth
-                match files_are_identical(file_path, &dest_file) {
-                    Ok(true) => {
-                        copied += 1;
-                        if do_move {
-                            if let Err(e) = fs::remove_file(file_path) {
-                                errors.push(format!(
-                                    "{}: transferred and verified but failed to delete source: {}",
-                                    file_path.display(),
-                                    e
-                                ));
-                            }
-                        }
-                    }
-                    Ok(false) => {
-                        let _ = fs::remove_file(&dest_file);
-                        errors.push(format!(
-                            "{}: integrity check failed — byte comparison mismatch (original retained, copy removed)",
-                            file_path.display()
-                        ));
-                    }
-                    Err(e) => {
-                        if do_move {
-                            errors.push(format!(
-                                "{}: transferred but verification failed: {} (original retained)",
-                                file_path.display(),
-                                e
-                            ));
-                        } else {
-                            errors.push(format!(
-                                "{}: transferred but could not verify: {}",
-                                file_path.display(),
-                                e
-                            ));
-                        }
-                    }
-                }
-            }
-            Ok(s) => {
-                errors.push(format!(
-                    "{}: rsync failed (exit code {})",
-                    file_path.display(),
-                    s.code().unwrap_or(-1)
-                ));
-            }
-            Err(e) => {
-                errors.push(format!("{}: {}", file_path.display(), e));
-            }
-        }
-
-        let _ = tx.send(WorkerMsg::Progress {
-            done: i + 1,
-            total,
-            file: file_path.to_string_lossy().to_string(),
-        });
-    }
-
-    let _ = tx.send(WorkerMsg::Finished {
-        copied,
-        skipped,
-        excluded_files,
-        excluded_dirs,
-        errors,
-    });
-}
-
-// ── Worker thread (remote via ssh/scp) ─────────────────────────────────
-
-fn run_remote_worker(
-    source: SourceSelection,
-    host: &str,
-    remote_base: &str,
-    do_move: bool,
-    conflict_mode: ConflictMode,
-    strip_spaces: bool,
-    transfer_mode: TransferMode,
-    patterns: &[String],
-    cancel_flag: Arc<AtomicBool>,
-    tx: mpsc::Sender<WorkerMsg>,
-) {
-    // SSH control-socket args — reuses a single TCP connection for all calls
-    let ctl = ["-o", "ControlMaster=auto",
-               "-o", "ControlPath=/tmp/kosmokopy_ssh_%h_%p_%r",
-               "-o", "ControlPersist=60"];
-
-    // Quick connectivity check
-    let check = Command::new("ssh")
-        .args(&ctl)
-        .args([host, "echo ok"])
-        .output();
-    match check {
-        Ok(o) if o.status.success() => {}
-        Ok(o) => {
-            let msg = String::from_utf8_lossy(&o.stderr);
-            let _ = tx.send(WorkerMsg::Error(format!(
-                "SSH connection to '{}' failed: {}", host, msg.trim()
-            )));
-            return;
-        }
-        Err(e) => {
-            let _ = tx.send(WorkerMsg::Error(format!(
-                "Could not run ssh command: {}", e
-            )));
-            return;
-        }
-    }
-
-    // Collect files locally
-    let (files, excluded_files, excluded_dirs) = match collect_files(&source, patterns) {
-        Ok(v) => v,
-        Err(e) => {
-            let _ = tx.send(WorkerMsg::Error(e));
-            return;
-        }
-    };
-
-    let total = files.len();
-    if total == 0 {
-        let _ = tx.send(WorkerMsg::Finished {
-            copied: 0,
-            skipped: vec![],
-            excluded_files,
-            excluded_dirs,
-            errors: vec![],
-        });
-        return;
-    }
-
-    let src_dir = match &source {
-        SourceSelection::Directory(d) => Some(d.clone()),
-        _ => None,
-    };
-
-    // Build list of (local_path, remote_path) pairs
-    let remote_base = remote_base.trim_end_matches('/');
-    let mut transfers: Vec<(PathBuf, String)> = Vec::new();
-    let mut remote_dirs: HashSet<String> = HashSet::new();
-    remote_dirs.insert(remote_base.to_string());
-    let mut early_skipped: Vec<String> = Vec::new();
-
-    for file_path in &files {
-        let rel_dest = match (&src_dir, transfer_mode) {
-            (Some(sd), TransferMode::FoldersAndFiles) => match file_path.strip_prefix(sd) {
-                Ok(rel) => {
-                    let root = sd.file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_default();
-                    if root.is_empty() { rel.to_string_lossy().to_string() }
-                    else { format!("{}/{}", root, rel.to_string_lossy()) }
-                }
-                Err(_) => {
-                    early_skipped.push(format!(
-                        "{}: outside source directory",
-                        file_path.display()
-                    ));
-                    continue;
-                }
-            },
-            _ => match file_path.file_name() {
-                Some(f) => f.to_string_lossy().to_string(),
-                None => {
-                    early_skipped.push(format!("{}: no filename", file_path.display()));
-                    continue;
-                }
-            },
-        };
-        let remote_file = format!("{}/{}", remote_base, rel_dest);
-        // Strip spaces from the remote path if requested
-        let remote_file = if strip_spaces {
-            remote_file.split('/').map(|c| c.replace(' ', "")).collect::<Vec<_>>().join("/")
-        } else {
-            remote_file
-        };
-        if let Some(parent) = Path::new(&remote_file).parent() {
-            remote_dirs.insert(parent.to_string_lossy().to_string());
-        }
-        transfers.push((file_path.clone(), remote_file));
-    }
-
-    // Create all remote directories in one SSH call
-    let dirs_arg: Vec<String> = remote_dirs.iter().map(|d| shell_quote(d)).collect();
-    let mkdir_result = Command::new("ssh")
-        .args(&ctl)
-        .arg(host)
-        .arg(format!("mkdir -p {}", dirs_arg.join(" ")))
-        .output();
-    if let Ok(o) = &mkdir_result {
-        if !o.status.success() {
-            let msg = String::from_utf8_lossy(&o.stderr);
-            let _ = tx.send(WorkerMsg::Error(format!(
-                "Failed to create remote directories: {}", msg.trim()
-            )));
-            return;
-        }
-    }
-
-    // If not overwriting, get list of existing remote files in one SSH call
-    let existing: HashSet<String> = if conflict_mode != ConflictMode::Overwrite {
-        let out = Command::new("ssh")
-            .args(&ctl)
-            .arg(host)
-            .arg(format!("find {} -type f 2>/dev/null", shell_quote(remote_base)))
-            .output();
-        match out {
-            Ok(o) => String::from_utf8_lossy(&o.stdout)
-                .lines()
-                .map(|l| l.to_string())
-                .collect(),
-            Err(_) => HashSet::new(),
-        }
-    } else {
-        HashSet::new()
-    };
-
-    let total_transfers = transfers.len();
-    let mut copied = 0usize;
-    let mut skipped = early_skipped;
-    let mut errors: Vec<String> = Vec::new();
-
-    for (i, (local, remote)) in transfers.iter().enumerate() {
-        if cancel_flag.load(Ordering::SeqCst) {
-            let _ = tx.send(WorkerMsg::Cancelled {
-                copied,
-                skipped,
-                excluded_files,
-                excluded_dirs,
-                errors,
-            });
-            return;
-        }
-        // Handle conflict if file exists remotely
-        let remote = if conflict_mode != ConflictMode::Overwrite && existing.contains(remote) {
-            match conflict_mode {
-                ConflictMode::Skip => {
-                    skipped.push(format!(
-                        "{}: already exists at destination",
-                        local.display()
-                    ));
-                    let _ = tx.send(WorkerMsg::Progress {
-                        done: i + 1,
-                        total: total_transfers,
-                        file: local.to_string_lossy().to_string(),
-                    });
-                    continue;
-                }
-                ConflictMode::Rename => {
-                    std::borrow::Cow::Owned(find_unique_remote_path_from_set(remote, &existing))
-                }
-                ConflictMode::Overwrite => unreachable!(),
-            }
-        } else {
-            std::borrow::Cow::Borrowed(remote.as_str())
-        };
-
-        // Transfer via scp
-        let scp_result = Command::new("scp")
-            .args(&ctl)
-            .arg("-q")
-            .arg(local)
-            .arg(format!("{}:{}", host, remote))
-            .status();
-
-        match scp_result {
-            Ok(s) if s.success() => {
-                // Verify integrity with SHA-256 hash comparison
-                match verify_remote_hash(local, host, &ctl, &remote) {
-                    Ok(true) => {
-                        copied += 1;
-                        if do_move {
-                            if let Err(e) = fs::remove_file(local) {
-                                errors.push(format!(
-                                    "{}: transferred and verified but failed to delete local: {}",
-                                    local.display(),
-                                    e
-                                ));
-                            }
-                        }
-                    }
-                    Ok(false) => {
-                        // Hash mismatch — remove corrupt remote copy, keep source
-                        let _ = Command::new("ssh")
-                            .args(&ctl)
-                            .arg(host)
-                            .arg(format!("rm -f {}", shell_quote(&remote)))
-                            .status();
-                        errors.push(format!(
-                            "{}: integrity check failed — hash mismatch (original retained, remote copy removed)",
-                            local.display()
-                        ));
-                    }
-                    Err(e) => {
-                        // Cannot verify — keep both, report error
-                        if do_move {
-                            errors.push(format!(
-                                "{}: transferred but verification failed: {} (original retained)",
-                                local.display(),
-                                e
-                            ));
-                        } else {
-                            errors.push(format!(
-                                "{}: transferred but could not verify: {}",
-                                local.display(),
-                                e
-                            ));
-                        }
-                    }
-                }
-            }
-            Ok(s) => {
-                errors.push(format!(
-                    "{}: scp failed (exit code {})",
-                    local.display(),
-                    s.code().unwrap_or(-1)
-                ));
-            }
-            Err(e) => {
-                errors.push(format!("{}: {}", local.display(), e));
-            }
-        }
-
-        let _ = tx.send(WorkerMsg::Progress {
-            done: i + 1,
-            total: total_transfers,
-            file: local.to_string_lossy().to_string(),
-        });
-    }
-
-    let _ = tx.send(WorkerMsg::Finished {
-        copied,
-        skipped,
-        excluded_files,
-        excluded_dirs,
-        errors,
-    });
-}
-
-// ── Byte-by-byte file comparison ───────────────────────────────────────
-
-fn files_are_identical(a: &Path, b: &Path) -> std::io::Result<bool> {
-    let meta_a = fs::metadata(a)?;
-    let meta_b = fs::metadata(b)?;
-    if meta_a.len() != meta_b.len() {
-        return Ok(false);
-    }
-
-    let mut fa = fs::File::open(a)?;
-    let mut fb = fs::File::open(b)?;
-    let mut buf_a = [0u8; 8192];
-    let mut buf_b = [0u8; 8192];
-
-    loop {
-        let n_a = fa.read(&mut buf_a)?;
-        let n_b = fb.read(&mut buf_b)?;
-        if n_a != n_b || buf_a[..n_a] != buf_b[..n_b] {
-            return Ok(false);
-        }
-        if n_a == 0 {
-            return Ok(true);
+                excluded_dirs: excluded_dirs.into_inner(),
+            })
         }
     }
 }
 
-// ── Remote file listing ────────────────────────────────────────────────
-
-/// List files on a remote host under `remote_base`, applying exclusion patterns.
-/// Returns (Vec<remote_path>, excluded_count).
-fn collect_remote_files(
-    host: &str,
-    ctl: &[&str],
-    remote_base: &str,
-    patterns: &[String],
-) -> Result<(Vec<String>, usize, usize), String> {
+/// List the files under `remote_base` on a remote host, leaving out the
+/// excluded ones. Paths are full remote paths, without the host.
+fn collect_remote_files(host: &str, remote_base: &str, patterns: &[String]) -> Result<Collected<String>, String> {
     let out = Command::new("ssh")
-        .args(ctl)
+        .args(SSH_CTL)
         .arg(host)
         .arg(format!("find {} -type f 2>/dev/null", shell_quote(remote_base)))
         .output()
@@ -2747,32 +1958,15 @@ fn collect_remote_files(
         ));
     }
 
-    // Parse exclusion patterns
-    let excluded_dirs: HashSet<String> = patterns
-        .iter()
-        .filter(|p| p.starts_with('/') && !p.starts_with("~/"))
-        .map(|p| p.trim_start_matches('/').to_string())
-        .collect();
-    let excluded_files: HashSet<String> = patterns
-        .iter()
-        .filter(|p| !p.starts_with('/') && !p.starts_with('~'))
-        .cloned()
-        .collect();
-    let wildcard_dirs: Vec<String> = patterns
-        .iter()
-        .filter(|p| p.starts_with("~/"))
-        .map(|p| p[2..].to_string())
-        .collect();
-    let wildcard_files: Vec<String> = patterns
-        .iter()
-        .filter(|p| p.starts_with('~') && !p.starts_with("~/"))
-        .map(|p| p[1..].to_string())
-        .collect();
-
-    let remote_base_slash = format!("{}/", remote_base.trim_end_matches('/'));
-    let mut collected = Vec::new();
-    let mut excluded_file_count = 0usize;
-    let mut excluded_dir_names: HashSet<String> = HashSet::new();
+    let exclusions = Exclusions::parse(patterns);
+    let base = remote_base.trim_end_matches('/');
+    let base_slash = format!("{}/", base);
+    let mut collected = Collected {
+        files: Vec::new(),
+        excluded_files: Vec::new(),
+        excluded_dirs: Vec::new(),
+    };
+    let mut seen_dirs: HashSet<String> = HashSet::new();
 
     for line in String::from_utf8_lossy(&out.stdout).lines() {
         let line = line.trim();
@@ -2780,12 +1974,10 @@ fn collect_remote_files(
             continue;
         }
 
-        // Get relative path from remote_base
-        let rel = if let Some(stripped) = line.strip_prefix(&remote_base_slash) {
+        // Path relative to the source folder; a single-file source is just its name.
+        let rel = if let Some(stripped) = line.strip_prefix(&base_slash) {
             stripped
-        } else if line == remote_base {
-            // The remote path is a single file, not a directory.
-            // Use just the filename as the relative path.
+        } else if line == remote_base || line == base {
             match Path::new(line).file_name() {
                 Some(name) => name.to_str().unwrap_or(line),
                 None => continue,
@@ -2794,988 +1986,751 @@ fn collect_remote_files(
             continue;
         };
 
-        // Check directory exclusions against each path component
+        // An excluded folder anywhere above the file leaves the file out with it.
         let parts: Vec<&str> = rel.split('/').collect();
-        let filename = parts.last().unwrap_or(&"");
-
-        // Check dir exclusions (all components except the filename)
-        let mut dir_excluded = false;
-        for part in &parts[..parts.len().saturating_sub(1)] {
-            if excluded_dirs.contains(*part)
-                || wildcard_dirs.iter().any(|pat| wildcard_matches(pat, part))
-            {
-                dir_excluded = true;
-                excluded_dir_names.insert(part.to_string());
-                break;
+        let folders = &parts[..parts.len().saturating_sub(1)];
+        if let Some(i) = folders.iter().position(|part| exclusions.dir_excluded(part)) {
+            let dir = format!("{}{}", base_slash, parts[..=i].join("/"));
+            if seen_dirs.insert(dir.clone()) {
+                collected.excluded_dirs.push(dir);
             }
-        }
-        if dir_excluded {
             continue;
         }
 
-        // Check file exclusions
-        if excluded_files.contains(*filename)
-            || wildcard_files.iter().any(|pat| wildcard_matches(pat, filename))
-        {
-            excluded_file_count += 1;
+        if exclusions.file_excluded(parts.last().copied().unwrap_or("")) {
+            collected.excluded_files.push(line.to_string());
             continue;
         }
 
-        collected.push(line.to_string());
+        collected.files.push(line.to_string());
     }
 
-    Ok((collected, excluded_file_count, excluded_dir_names.len()))
+    Ok(collected)
 }
 
-// ── Worker thread (remote source → local destination) ──────────────────
+// -- Transfer log -------------------------------------------------------------
+//
+// Every run writes a log file: one JSON object per line, each written as soon
+// as the event happens, so the file is complete up to the moment a run stops
+// for whatever reason. The first line records the settings; then come one line
+// for each excluded file or folder and one line for each source file (what
+// happened to it and where it went); the last line records the totals and how
+// the run ended. TransferLog is also the only place that counts outcomes, so
+// the totals shown in the window or printed by the command line always agree
+// with the log.
 
-fn run_remote_to_local_worker(
-    src_host: &str,
-    src_remote_base: &str,
-    local_dst: &str,
-    do_move: bool,
-    conflict_mode: ConflictMode,
-    strip_spaces: bool,
-    transfer_mode: TransferMode,
-    patterns: &[String],
-    transfer_method: TransferMethod,
-    cancel_flag: Arc<AtomicBool>,
+/// What happened to one source file, for the log.
+#[derive(Default)]
+struct FileEvent {
+    source: String,
+    destination: Option<String>,
+    size: Option<u64>,
+    sha256: Option<String>,
+    renamed_from: Option<String>,
+    replaced_existing: bool,
+    moved: bool,
+    note: Option<String>,
+}
+
+impl FileEvent {
+    fn new(source: String) -> Self {
+        FileEvent { source, ..Default::default() }
+    }
+    fn to(mut self, destination: String) -> Self {
+        self.destination = Some(destination);
+        self
+    }
+    fn size(mut self, size: Option<u64>) -> Self {
+        self.size = size;
+        self
+    }
+    fn sha256(mut self, hash: String) -> Self {
+        self.sha256 = Some(hash);
+        self
+    }
+    fn renamed_from(mut self, original: String) -> Self {
+        self.renamed_from = Some(original);
+        self
+    }
+    fn replaced_existing(mut self) -> Self {
+        self.replaced_existing = true;
+        self
+    }
+    fn moved(mut self) -> Self {
+        self.moved = true;
+        self
+    }
+    fn note(mut self, note: &str) -> Self {
+        self.note = Some(note.to_string());
+        self
+    }
+}
+
+/// Numbers the runs started by this process, so two runs started in the same
+/// second still get separate log files.
+static RUN_COUNTER: AtomicUsize = AtomicUsize::new(0);
+
+/// Counts every outcome of a run, writes it to the run's log file and sends
+/// progress and the final result to the window or the command line.
+struct TransferLog {
     tx: mpsc::Sender<WorkerMsg>,
-) {
-    let ctl = [
-        "-o", "ControlMaster=auto",
-        "-o", "ControlPath=/tmp/kosmokopy_ssh_%h_%p_%r",
-        "-o", "ControlPersist=60",
-    ];
+    file: Option<fs::File>,
+    path: Option<PathBuf>,
+    run_id: String,
+    copied: usize,
+    skipped: Vec<String>,
+    errors: Vec<String>,
+    excluded_files: usize,
+    excluded_dirs: usize,
+    write_error: Option<String>,
+    ended: bool,
+}
 
-    // Connectivity check to source
-    let check = Command::new("ssh")
-        .args(&ctl)
-        .args([src_host, "echo ok"])
-        .output();
-    match check {
-        Ok(o) if o.status.success() => {}
-        Ok(o) => {
-            let _ = tx.send(WorkerMsg::Error(format!(
-                "SSH connection to source '{}' failed: {}",
-                src_host,
-                String::from_utf8_lossy(&o.stderr).trim()
-            )));
-            return;
-        }
-        Err(e) => {
-            let _ = tx.send(WorkerMsg::Error(format!("Could not run ssh: {}", e)));
-            return;
-        }
-    }
-
-    // List remote source files
-    let (remote_files, excluded_files, excluded_dirs) = match collect_remote_files(src_host, &ctl, src_remote_base, patterns) {
-        Ok(v) => v,
-        Err(e) => {
-            let _ = tx.send(WorkerMsg::Error(e));
-            return;
-        }
-    };
-
-    let total = remote_files.len();
-    if total == 0 {
-        let _ = tx.send(WorkerMsg::Finished {
+impl TransferLog {
+    /// Create the run's log file in `dir` and write the line recording the settings.
+    fn start(dir: &Path, job: &TransferJob, interface: &str, tx: mpsc::Sender<WorkerMsg>) -> std::io::Result<TransferLog> {
+        fs::create_dir_all(dir)?;
+        let run_id = format!(
+            "{}_{}_{}",
+            file_stamp(SystemTime::now()),
+            std::process::id(),
+            RUN_COUNTER.fetch_add(1, Ordering::SeqCst) + 1
+        );
+        let path = dir.join(format!("kosmokopy_{}.jsonl", run_id));
+        let file = fs::OpenOptions::new().write(true).create_new(true).open(&path)?;
+        let mut rec = TransferLog {
+            tx,
+            file: Some(file),
+            path: Some(path),
+            run_id,
             copied: 0,
-            skipped: vec![],
-            excluded_files,
-            excluded_dirs,
-            errors: vec![],
-        });
-        return;
+            skipped: Vec::new(),
+            errors: Vec::new(),
+            excluded_files: 0,
+            excluded_dirs: 0,
+            write_error: None,
+            ended: false,
+        };
+
+        let s = job.settings;
+        let mut line = rec.line("run_started");
+        line.text("kosmokopy_version", env!("CARGO_PKG_VERSION"))
+            .text("interface", interface)
+            .text("machine", &machine_name())
+            .text("user", &std::env::var("USER").or_else(|_| std::env::var("LOGNAME")).unwrap_or_default());
+        match &job.source {
+            SourceSelection::Files(paths) => {
+                let names: Vec<String> = paths.iter().map(|p| p.display().to_string()).collect();
+                line.list("source_files", &names);
+            }
+            SourceSelection::Directory(p) => {
+                line.text("source", &p.display().to_string());
+            }
+            SourceSelection::Remote(host, p) => {
+                line.text("source", &remote_label(host, p));
+            }
+            SourceSelection::None => {
+                line.text("source", "");
+            }
+        }
+        line.text("destination", &job.destination)
+            .text("operation", if s.do_move { "move" } else { "copy" })
+            .text("method", match s.method {
+                TransferMethod::Standard => "standard",
+                TransferMethod::Rsync => "rsync",
+            })
+            .text("mode", match s.transfer_mode {
+                TransferMode::FoldersAndFiles => "folders and files",
+                TransferMode::FilesOnly => "files only",
+            })
+            .text("if_file_exists", match s.conflict_mode {
+                ConflictMode::Skip => "skip",
+                ConflictMode::Overwrite => "overwrite",
+                ConflictMode::Rename => "rename",
+            })
+            .flag("strip_spaces", s.strip_spaces)
+            .list("exclusions", &job.patterns);
+        rec.write(line);
+
+        if let Some(e) = rec.write_error.take() {
+            // The file exists but cannot be written, so there is nothing to close.
+            rec.ended = true;
+            return Err(std::io::Error::other(e));
+        }
+        Ok(rec)
     }
 
-    let dst_path = PathBuf::from(local_dst);
-    if !dst_path.exists() {
-        if let Err(e) = fs::create_dir_all(&dst_path) {
-            let _ = tx.send(WorkerMsg::Error(format!(
-                "Failed to create destination directory: {}", e
-            )));
-            return;
+    fn log_path(&self) -> Option<String> {
+        self.path.as_ref().map(|p| p.display().to_string())
+    }
+
+    /// Start a log line with the fields every line has.
+    fn line(&self, event: &str) -> JsonLine {
+        let mut l = JsonLine::new();
+        l.text("time", &iso_utc(SystemTime::now()))
+            .text("run", &self.run_id)
+            .text("event", event);
+        l
+    }
+
+    fn write(&mut self, line: JsonLine) {
+        let mut text = line.finish();
+        text.push('\n');
+        if let Some(f) = self.file.as_mut() {
+            if let Err(e) = f.write_all(text.as_bytes()) {
+                if self.write_error.is_none() {
+                    self.write_error = Some(e.to_string());
+                }
+            }
         }
     }
 
-    let src_base = src_remote_base.trim_end_matches('/');
-    let src_base_slash = format!("{}/", src_base);
-    let src_root_name = Path::new(src_base).file_name()
-        .map(|f| f.to_string_lossy().to_string())
-        .unwrap_or_default();
-    let ssh_cmd = "ssh -o ControlMaster=auto -o ControlPath=/tmp/kosmokopy_ssh_%h_%p_%r -o ControlPersist=60";
-
-    let mut copied = 0usize;
-    let mut skipped: Vec<String> = Vec::new();
-    let mut errors: Vec<String> = Vec::new();
-
-    for (i, remote_file) in remote_files.iter().enumerate() {
-        if cancel_flag.load(Ordering::SeqCst) {
-            let _ = tx.send(WorkerMsg::Cancelled {
-                copied,
-                skipped,
-                excluded_files,
-                excluded_dirs,
-                errors,
-            });
-            return;
-        }
-        let rel = remote_file
-            .strip_prefix(&src_base_slash)
-            .unwrap_or(remote_file);
-
-        let local_dest = match transfer_mode {
-            TransferMode::FoldersAndFiles => {
-                if src_root_name.is_empty() { dst_path.join(rel) }
-                else { dst_path.join(&src_root_name).join(rel) }
-            }
-            TransferMode::FilesOnly => {
-                let fname = Path::new(rel)
-                    .file_name()
-                    .map(|f| f.to_string_lossy().to_string())
-                    .unwrap_or_else(|| rel.to_string());
-                dst_path.join(fname)
-            }
-        };
-
-        let mut local_dest = if strip_spaces {
-            strip_spaces_from_path(&dst_path, &local_dest)
-        } else {
-            local_dest
-        };
-
-        // Create parent directory
-        if let Some(parent) = local_dest.parent() {
-            if let Err(e) = fs::create_dir_all(parent) {
-                errors.push(format!("{}: {}", remote_file, e));
-                continue;
-            }
-        }
-
-        // Check conflict
-        if local_dest.exists() {
-            match conflict_mode {
-                ConflictMode::Skip => {
-                    skipped.push(format!("{}: already exists at destination", remote_file));
-                    let _ = tx.send(WorkerMsg::Progress {
-                        done: i + 1,
-                        total,
-                        file: remote_file.clone(),
-                    });
-                    continue;
-                }
-                ConflictMode::Rename => {
-                    local_dest = find_unique_local_path(&local_dest);
-                }
-                ConflictMode::Overwrite => {
-                    // fall through
-                }
-            }
-        }
-
-        // Download from source
-        let download_ok = match transfer_method {
-            TransferMethod::Standard => {
-                let result = Command::new("scp")
-                    .args(&ctl)
-                    .arg("-q")
-                    .arg(format!("{}:{}", src_host, remote_file))
-                    .arg(&local_dest)
-                    .status();
-                matches!(result, Ok(s) if s.success())
-            }
-            TransferMethod::Rsync => {
-                let result = Command::new("rsync")
-                    .args(["-az", "--checksum"])
-                    .arg("-e")
-                    .arg(ssh_cmd)
-                    .arg(format!("{}:{}", src_host, rsync_escape_remote(remote_file)))
-                    .arg(&local_dest)
-                    .status();
-                matches!(result, Ok(s) if s.success())
-            }
-        };
-
-        if !download_ok {
-            errors.push(format!("{}: download from source failed", remote_file));
-            let _ = tx.send(WorkerMsg::Progress {
-                done: i + 1,
-                total,
-                file: remote_file.clone(),
-            });
-            continue;
-        }
-
-        // Verify download with SHA-256
-        match verify_remote_hash(&local_dest, src_host, &ctl, remote_file) {
-            Ok(true) => {
-                copied += 1;
-                if do_move {
-                    // Delete from source host
-                    let rm_result = Command::new("ssh")
-                        .args(&ctl)
-                        .arg(src_host)
-                        .arg(format!("rm -f {}", shell_quote(remote_file)))
-                        .status();
-                    if !matches!(rm_result, Ok(s) if s.success()) {
-                        errors.push(format!(
-                            "{}: downloaded and verified but failed to delete from source",
-                            remote_file
-                        ));
-                    }
-                }
-            }
-            Ok(false) => {
-                let _ = fs::remove_file(&local_dest);
-                errors.push(format!(
-                    "{}: download integrity check failed — hash mismatch (local copy removed)",
-                    remote_file
-                ));
-            }
-            Err(e) => {
-                if do_move {
-                    errors.push(format!(
-                        "{}: downloaded but verification failed: {} (source retained)",
-                        remote_file, e
-                    ));
-                } else {
-                    errors.push(format!(
-                        "{}: downloaded but could not verify: {}",
-                        remote_file, e
-                    ));
-                }
-            }
-        }
-
-        let _ = tx.send(WorkerMsg::Progress {
-            done: i + 1,
+    fn progress(&self, done: usize, total: usize, file: &str) {
+        let _ = self.tx.send(WorkerMsg::Progress {
+            done,
             total,
-            file: remote_file.clone(),
+            file: file.to_string(),
         });
     }
 
-    let _ = tx.send(WorkerMsg::Finished {
-        copied,
-        skipped,
-        excluded_files,
-        excluded_dirs,
-        errors,
-    });
-}
-
-// ── Worker thread (remote source → remote destination via SCP) ─────────
-
-fn run_remote_to_remote_worker(
-    src_host: &str,
-    src_remote_base: &str,
-    dst_host: &str,
-    dst_remote_base: &str,
-    do_move: bool,
-    conflict_mode: ConflictMode,
-    strip_spaces: bool,
-    transfer_mode: TransferMode,
-    patterns: &[String],
-    cancel_flag: Arc<AtomicBool>,
-    tx: mpsc::Sender<WorkerMsg>,
-) {
-    let ctl = [
-        "-o", "ControlMaster=auto",
-        "-o", "ControlPath=/tmp/kosmokopy_ssh_%h_%p_%r",
-        "-o", "ControlPersist=60",
-    ];
-
-    // Connectivity check to both hosts
-    for host in [src_host, dst_host] {
-        let check = Command::new("ssh")
-            .args(&ctl)
-            .args([host, "echo ok"])
-            .output();
-        match check {
-            Ok(o) if o.status.success() => {}
-            Ok(o) => {
-                let _ = tx.send(WorkerMsg::Error(format!(
-                    "SSH connection to '{}' failed: {}",
-                    host,
-                    String::from_utf8_lossy(&o.stderr).trim()
-                )));
-                return;
-            }
-            Err(e) => {
-                let _ = tx.send(WorkerMsg::Error(format!("Could not run ssh: {}", e)));
-                return;
+    /// Record the files and folders the exclusion patterns left out.
+    fn excluded(&mut self, files: &[String], dirs: &[String]) {
+        for (kind, paths) in [("folder", dirs), ("file", files)] {
+            for p in paths {
+                let mut l = self.line("excluded");
+                l.text("kind", kind).text("path", p);
+                self.write(l);
             }
         }
+        self.excluded_files += files.len();
+        self.excluded_dirs += dirs.len();
     }
 
-    // List remote source files
-    let (remote_files, excluded_files, excluded_dirs) = match collect_remote_files(src_host, &ctl, src_remote_base, patterns) {
-        Ok(v) => v,
-        Err(e) => {
-            let _ = tx.send(WorkerMsg::Error(e));
-            return;
+    fn file_line(&mut self, outcome: &str, ev: &FileEvent, reason: Option<&str>) {
+        let mut l = self.line("file");
+        l.text("outcome", outcome).text("source", &ev.source);
+        if let Some(d) = &ev.destination {
+            l.text("destination", d);
         }
-    };
-
-    let total = remote_files.len();
-    if total == 0 {
-        let _ = tx.send(WorkerMsg::Finished {
-            copied: 0,
-            skipped: vec![],
-            excluded_files,
-            excluded_dirs,
-            errors: vec![],
-        });
-        return;
+        if let Some(r) = &ev.renamed_from {
+            l.text("renamed_from", r);
+        }
+        if ev.replaced_existing {
+            l.flag("replaced_existing", true);
+        }
+        if let Some(n) = ev.size {
+            l.number("size", n);
+        }
+        if let Some(h) = &ev.sha256 {
+            l.text("sha256", h);
+        }
+        if let Some(n) = &ev.note {
+            l.text("note", n);
+        }
+        if let Some(r) = reason {
+            l.text("reason", r);
+        }
+        self.write(l);
     }
 
-    // Create a temp directory for the local staging area
-    let temp_dir = match tempdir_for_relay() {
-        Ok(d) => d,
-        Err(e) => {
-            let _ = tx.send(WorkerMsg::Error(format!(
-                "Failed to create temp directory: {}", e
-            )));
-            return;
-        }
-    };
-
-    let src_base = src_remote_base.trim_end_matches('/');
-    let src_base_slash = format!("{}/", src_base);
-    let src_root_name = Path::new(src_base).file_name()
-        .map(|f| f.to_string_lossy().to_string())
-        .unwrap_or_default();
-    let dst_base = dst_remote_base.trim_end_matches('/');
-
-    // Build destination remote paths and ensure remote dirs
-    let mut transfers: Vec<(String, String, PathBuf)> = Vec::new(); // (src_remote, dst_remote, local_temp)
-    let mut dst_remote_dirs: HashSet<String> = HashSet::new();
-    dst_remote_dirs.insert(dst_base.to_string());
-
-    for remote_file in &remote_files {
-        // For single-file sources, strip_prefix fails because
-        // src_base_slash is "<file>/" which doesn't match. Use just
-        // the filename so local_temp stays inside temp_dir.
-        let is_single_file = remote_file.as_str() == src_base;
-        let rel = remote_file
-            .strip_prefix(&src_base_slash)
-            .unwrap_or_else(|| {
-                Path::new(remote_file.as_str())
-                    .file_name()
-                    .and_then(|f| f.to_str())
-                    .unwrap_or(remote_file.as_str())
-            });
-
-        let dst_rel = match transfer_mode {
-            TransferMode::FoldersAndFiles => {
-                if src_root_name.is_empty() || is_single_file { rel.to_string() }
-                else { format!("{}/{}", src_root_name, rel) }
-            }
-            TransferMode::FilesOnly => {
-                Path::new(rel)
-                    .file_name()
-                    .map(|f| f.to_string_lossy().to_string())
-                    .unwrap_or_else(|| rel.to_string())
-            }
-        };
-
-        let dst_remote = format!("{}/{}", dst_base, dst_rel);
-        let dst_remote = if strip_spaces {
-            dst_remote.split('/').map(|c| c.replace(' ', "")).collect::<Vec<_>>().join("/")
-        } else {
-            dst_remote
-        };
-
-        if let Some(parent) = Path::new(&dst_remote).parent() {
-            dst_remote_dirs.insert(parent.to_string_lossy().to_string());
-        }
-
-        // Local temp path preserves structure for staging
-        let local_temp = temp_dir.join(rel);
-        transfers.push((remote_file.clone(), dst_remote, local_temp));
+    /// The file reached its destination and was checked; in move mode the
+    /// source was also deleted.
+    fn copied(&mut self, ev: FileEvent) {
+        self.copied += 1;
+        self.file_line(if ev.moved { "moved" } else { "copied" }, &ev, None);
     }
 
-    // Create all destination remote directories
-    let dirs_arg: Vec<String> = dst_remote_dirs.iter().map(|d| shell_quote(d)).collect();
-    let mkdir_result = Command::new("ssh")
-        .args(&ctl)
-        .arg(dst_host)
-        .arg(format!("mkdir -p {}", dirs_arg.join(" ")))
-        .output();
-    if let Ok(o) = &mkdir_result {
-        if !o.status.success() {
-            let _ = tx.send(WorkerMsg::Error(format!(
-                "Failed to create remote directories on destination: {}",
-                String::from_utf8_lossy(&o.stderr).trim()
-            )));
-            let _ = fs::remove_dir_all(&temp_dir);
-            return;
-        }
+    /// Move mode: the file reached its destination and was checked, but the
+    /// source could not be deleted. Counts as copied and as an error.
+    fn copied_but_source_kept(&mut self, ev: FileEvent, reason: impl AsRef<str>) {
+        let reason = reason.as_ref();
+        self.copied += 1;
+        self.file_line("copied", &ev, Some(reason));
+        self.errors.push(format!("{}: {}", ev.source, reason));
     }
 
-    // If not overwriting, get existing files on destination
-    let existing: HashSet<String> = if conflict_mode != ConflictMode::Overwrite {
-        let out = Command::new("ssh")
-            .args(&ctl)
-            .arg(dst_host)
-            .arg(format!("find {} -type f 2>/dev/null", shell_quote(dst_base)))
-            .output();
-        match out {
-            Ok(o) => String::from_utf8_lossy(&o.stdout)
-                .lines()
-                .map(|l| l.to_string())
-                .collect(),
-            Err(_) => HashSet::new(),
-        }
-    } else {
-        HashSet::new()
-    };
-
-    let total_transfers = transfers.len();
-    let mut copied = 0usize;
-    let mut skipped: Vec<String> = Vec::new();
-    let mut errors: Vec<String> = Vec::new();
-
-    for (i, (src_remote, dst_remote, local_temp)) in transfers.iter().enumerate() {
-        if cancel_flag.load(Ordering::SeqCst) {
-            let _ = tx.send(WorkerMsg::Cancelled {
-                copied,
-                skipped,
-                excluded_files,
-                excluded_dirs,
-                errors,
-            });
-            return;
-        }
-        // Handle conflict if destination exists
-        let dst_remote = if conflict_mode != ConflictMode::Overwrite && existing.contains(dst_remote) {
-            match conflict_mode {
-                ConflictMode::Skip => {
-                    skipped.push(format!("{}: already exists at destination", src_remote));
-                    let _ = tx.send(WorkerMsg::Progress {
-                        done: i + 1,
-                        total: total_transfers,
-                        file: src_remote.clone(),
-                    });
-                    continue;
-                }
-                ConflictMode::Rename => {
-                    std::borrow::Cow::Owned(find_unique_remote_path_from_set(dst_remote, &existing))
-                }
-                ConflictMode::Overwrite => unreachable!(),
-            }
-        } else {
-            std::borrow::Cow::Borrowed(dst_remote.as_str())
-        };
-
-        // Create local temp parent dir
-        if let Some(parent) = local_temp.parent() {
-            if let Err(e) = fs::create_dir_all(parent) {
-                errors.push(format!("{}: temp dir error: {}", src_remote, e));
-                continue;
-            }
-        }
-
-        // Step 1: Download from source to local temp
-        let dl_result = Command::new("scp")
-            .args(&ctl)
-            .arg("-q")
-            .arg(format!("{}:{}", src_host, src_remote))
-            .arg(local_temp)
-            .status();
-        if !matches!(dl_result, Ok(s) if s.success()) {
-            errors.push(format!("{}: download from source failed", src_remote));
-            let _ = tx.send(WorkerMsg::Progress {
-                done: i + 1,
-                total: total_transfers,
-                file: src_remote.clone(),
-            });
-            continue;
-        }
-
-        // Verify download
-        match verify_remote_hash(local_temp, src_host, &ctl, src_remote) {
-            Ok(true) => {}
-            Ok(false) => {
-                let _ = fs::remove_file(local_temp);
-                errors.push(format!(
-                    "{}: download integrity check failed — hash mismatch",
-                    src_remote
-                ));
-                let _ = tx.send(WorkerMsg::Progress {
-                    done: i + 1,
-                    total: total_transfers,
-                    file: src_remote.clone(),
-                });
-                continue;
-            }
-            Err(e) => {
-                let _ = fs::remove_file(local_temp);
-                errors.push(format!(
-                    "{}: download verification error: {}",
-                    src_remote, e
-                ));
-                let _ = tx.send(WorkerMsg::Progress {
-                    done: i + 1,
-                    total: total_transfers,
-                    file: src_remote.clone(),
-                });
-                continue;
-            }
-        }
-
-        // Step 2: Upload from local temp to destination
-        let ul_result = Command::new("scp")
-            .args(&ctl)
-            .arg("-q")
-            .arg(local_temp)
-            .arg(format!("{}:{}", dst_host, dst_remote))
-            .status();
-        if !matches!(ul_result, Ok(s) if s.success()) {
-            let _ = fs::remove_file(local_temp);
-            errors.push(format!("{}: upload to destination failed", src_remote));
-            let _ = tx.send(WorkerMsg::Progress {
-                done: i + 1,
-                total: total_transfers,
-                file: src_remote.clone(),
-            });
-            continue;
-        }
-
-        // Verify upload
-        match verify_remote_hash(local_temp, dst_host, &ctl, &dst_remote) {
-            Ok(true) => {
-                copied += 1;
-                // Clean up local temp
-                let _ = fs::remove_file(local_temp);
-                if do_move {
-                    let rm_result = Command::new("ssh")
-                        .args(&ctl)
-                        .arg(src_host)
-                        .arg(format!("rm -f {}", shell_quote(src_remote)))
-                        .status();
-                    if !matches!(rm_result, Ok(s) if s.success()) {
-                        errors.push(format!(
-                            "{}: transferred and verified but failed to delete from source",
-                            src_remote
-                        ));
-                    }
-                }
-            }
-            Ok(false) => {
-                let _ = fs::remove_file(local_temp);
-                // Remove corrupt destination copy
-                let _ = Command::new("ssh")
-                    .args(&ctl)
-                    .arg(dst_host)
-                    .arg(format!("rm -f {}", shell_quote(&dst_remote)))
-                    .status();
-                errors.push(format!(
-                    "{}: upload integrity check failed — hash mismatch (source retained, dest copy removed)",
-                    src_remote
-                ));
-            }
-            Err(e) => {
-                let _ = fs::remove_file(local_temp);
-                if do_move {
-                    errors.push(format!(
-                        "{}: uploaded but verification failed: {} (source retained)",
-                        src_remote, e
-                    ));
-                } else {
-                    errors.push(format!(
-                        "{}: uploaded but could not verify: {}",
-                        src_remote, e
-                    ));
-                }
-            }
-        }
-
-        let _ = tx.send(WorkerMsg::Progress {
-            done: i + 1,
-            total: total_transfers,
-            file: src_remote.clone(),
-        });
+    fn skipped(&mut self, ev: FileEvent, reason: impl AsRef<str>) {
+        let reason = reason.as_ref();
+        self.file_line("skipped", &ev, Some(reason));
+        self.skipped.push(format!("{}: {}", ev.source, reason));
     }
 
-    // Clean up temp directory
-    let _ = fs::remove_dir_all(&temp_dir);
-
-    let _ = tx.send(WorkerMsg::Finished {
-        copied,
-        skipped,
-        excluded_files,
-        excluded_dirs,
-        errors,
-    });
-}
-
-// ── Worker thread (remote source → remote destination via rsync) ───────
-
-fn run_remote_to_remote_rsync_worker(
-    src_host: &str,
-    src_remote_base: &str,
-    dst_host: &str,
-    dst_remote_base: &str,
-    do_move: bool,
-    conflict_mode: ConflictMode,
-    strip_spaces: bool,
-    transfer_mode: TransferMode,
-    patterns: &[String],
-    cancel_flag: Arc<AtomicBool>,
-    tx: mpsc::Sender<WorkerMsg>,
-) {
-    let ctl = [
-        "-o", "ControlMaster=auto",
-        "-o", "ControlPath=/tmp/kosmokopy_ssh_%h_%p_%r",
-        "-o", "ControlPersist=60",
-    ];
-    let ssh_cmd = "ssh -o ControlMaster=auto -o ControlPath=/tmp/kosmokopy_ssh_%h_%p_%r -o ControlPersist=60";
-
-    // Connectivity check to both hosts
-    for host in [src_host, dst_host] {
-        let check = Command::new("ssh")
-            .args(&ctl)
-            .args([host, "echo ok"])
-            .output();
-        match check {
-            Ok(o) if o.status.success() => {}
-            Ok(o) => {
-                let _ = tx.send(WorkerMsg::Error(format!(
-                    "SSH connection to '{}' failed: {}",
-                    host,
-                    String::from_utf8_lossy(&o.stderr).trim()
-                )));
-                return;
-            }
-            Err(e) => {
-                let _ = tx.send(WorkerMsg::Error(format!("Could not run ssh: {}", e)));
-                return;
-            }
-        }
+    fn failed(&mut self, ev: FileEvent, reason: impl AsRef<str>) {
+        let reason = reason.as_ref();
+        self.file_line("failed", &ev, Some(reason));
+        self.errors.push(format!("{}: {}", ev.source, reason));
     }
 
-    // Check rsync availability
-    match Command::new("rsync").arg("--version").output() {
-        Ok(o) if o.status.success() => {}
-        _ => {
-            let _ = tx.send(WorkerMsg::Error(
-                "rsync is not installed or not found in PATH".to_string(),
+    /// Checked before each file: ends the run if the user cancelled it or the
+    /// log can no longer be written.
+    fn stop_requested(&mut self, cancel_flag: &AtomicBool) -> bool {
+        if let Some(e) = self.write_error.clone() {
+            self.fail_run(format!(
+                "Stopped because the transfer log could not be written ({}). {} file(s) had been transferred.",
+                e, self.copied
             ));
-            return;
+            return true;
         }
-    }
-
-    // List remote source files
-    let (remote_files, excluded_files, excluded_dirs) = match collect_remote_files(src_host, &ctl, src_remote_base, patterns) {
-        Ok(v) => v,
-        Err(e) => {
-            let _ = tx.send(WorkerMsg::Error(e));
-            return;
-        }
-    };
-
-    let total = remote_files.len();
-    if total == 0 {
-        let _ = tx.send(WorkerMsg::Finished {
-            copied: 0,
-            skipped: vec![],
-            excluded_files,
-            excluded_dirs,
-            errors: vec![],
-        });
-        return;
-    }
-
-    let temp_dir = match tempdir_for_relay() {
-        Ok(d) => d,
-        Err(e) => {
-            let _ = tx.send(WorkerMsg::Error(format!(
-                "Failed to create temp directory: {}", e
-            )));
-            return;
-        }
-    };
-
-    let src_base = src_remote_base.trim_end_matches('/');
-    let src_base_slash = format!("{}/", src_base);
-    let src_root_name = Path::new(src_base).file_name()
-        .map(|f| f.to_string_lossy().to_string())
-        .unwrap_or_default();
-    let dst_base = dst_remote_base.trim_end_matches('/');
-
-    let mut transfers: Vec<(String, String, PathBuf)> = Vec::new();
-    let mut dst_remote_dirs: HashSet<String> = HashSet::new();
-    dst_remote_dirs.insert(dst_base.to_string());
-
-    for remote_file in &remote_files {
-        // For single-file sources, strip_prefix fails because
-        // src_base_slash is "<file>/" which doesn't match. Use just
-        // the filename so local_temp stays inside temp_dir.
-        let is_single_file = remote_file.as_str() == src_base;
-        let rel = remote_file
-            .strip_prefix(&src_base_slash)
-            .unwrap_or_else(|| {
-                Path::new(remote_file.as_str())
-                    .file_name()
-                    .and_then(|f| f.to_str())
-                    .unwrap_or(remote_file.as_str())
-            });
-
-        let dst_rel = match transfer_mode {
-            TransferMode::FoldersAndFiles => {
-                if src_root_name.is_empty() || is_single_file { rel.to_string() }
-                else { format!("{}/{}", src_root_name, rel) }
-            }
-            TransferMode::FilesOnly => {
-                Path::new(rel)
-                    .file_name()
-                    .map(|f| f.to_string_lossy().to_string())
-                    .unwrap_or_else(|| rel.to_string())
-            }
-        };
-
-        let dst_remote = format!("{}/{}", dst_base, dst_rel);
-        let dst_remote = if strip_spaces {
-            dst_remote.split('/').map(|c| c.replace(' ', "")).collect::<Vec<_>>().join("/")
-        } else {
-            dst_remote
-        };
-
-        if let Some(parent) = Path::new(&dst_remote).parent() {
-            dst_remote_dirs.insert(parent.to_string_lossy().to_string());
-        }
-
-        let local_temp = temp_dir.join(rel);
-        transfers.push((remote_file.clone(), dst_remote, local_temp));
-    }
-
-    // Create destination remote directories
-    let dirs_arg: Vec<String> = dst_remote_dirs.iter().map(|d| shell_quote(d)).collect();
-    let mkdir_result = Command::new("ssh")
-        .args(&ctl)
-        .arg(dst_host)
-        .arg(format!("mkdir -p {}", dirs_arg.join(" ")))
-        .output();
-    if let Ok(o) = &mkdir_result {
-        if !o.status.success() {
-            let _ = tx.send(WorkerMsg::Error(format!(
-                "Failed to create remote directories on destination: {}",
-                String::from_utf8_lossy(&o.stderr).trim()
-            )));
-            let _ = fs::remove_dir_all(&temp_dir);
-            return;
-        }
-    }
-
-    let existing: HashSet<String> = if conflict_mode != ConflictMode::Overwrite {
-        let out = Command::new("ssh")
-            .args(&ctl)
-            .arg(dst_host)
-            .arg(format!("find {} -type f 2>/dev/null", shell_quote(dst_base)))
-            .output();
-        match out {
-            Ok(o) => String::from_utf8_lossy(&o.stdout)
-                .lines()
-                .map(|l| l.to_string())
-                .collect(),
-            Err(_) => HashSet::new(),
-        }
-    } else {
-        HashSet::new()
-    };
-
-    let total_transfers = transfers.len();
-    let mut copied = 0usize;
-    let mut skipped: Vec<String> = Vec::new();
-    let mut errors: Vec<String> = Vec::new();
-
-    for (i, (src_remote, dst_remote, local_temp)) in transfers.iter().enumerate() {
         if cancel_flag.load(Ordering::SeqCst) {
-            let _ = tx.send(WorkerMsg::Cancelled {
-                copied,
-                skipped,
-                excluded_files,
-                excluded_dirs,
-                errors,
-            });
-            return;
+            self.cancel();
+            return true;
         }
-        let dst_remote = if conflict_mode != ConflictMode::Overwrite && existing.contains(dst_remote) {
-            match conflict_mode {
-                ConflictMode::Skip => {
-                    skipped.push(format!("{}: already exists at destination", src_remote));
-                    let _ = tx.send(WorkerMsg::Progress {
-                        done: i + 1,
-                        total: total_transfers,
-                        file: src_remote.clone(),
-                    });
-                    continue;
-                }
-                ConflictMode::Rename => {
-                    std::borrow::Cow::Owned(find_unique_remote_path_from_set(dst_remote, &existing))
-                }
-                ConflictMode::Overwrite => unreachable!(),
-            }
-        } else {
-            std::borrow::Cow::Borrowed(dst_remote.as_str())
-        };
-
-        if let Some(parent) = local_temp.parent() {
-            if let Err(e) = fs::create_dir_all(parent) {
-                errors.push(format!("{}: temp dir error: {}", src_remote, e));
-                continue;
-            }
-        }
-
-        // Download from source via rsync
-        let dl_result = Command::new("rsync")
-            .args(["-az", "--checksum"])
-            .arg("-e")
-            .arg(ssh_cmd)
-            .arg(format!("{}:{}", src_host, rsync_escape_remote(src_remote)))
-            .arg(local_temp)
-            .status();
-        if !matches!(dl_result, Ok(s) if s.success()) {
-            errors.push(format!("{}: rsync download from source failed", src_remote));
-            let _ = tx.send(WorkerMsg::Progress {
-                done: i + 1,
-                total: total_transfers,
-                file: src_remote.clone(),
-            });
-            continue;
-        }
-
-        // Verify download
-        match verify_remote_hash(local_temp, src_host, &ctl, src_remote) {
-            Ok(true) => {}
-            Ok(false) => {
-                let _ = fs::remove_file(local_temp);
-                errors.push(format!(
-                    "{}: download integrity check failed — hash mismatch",
-                    src_remote
-                ));
-                let _ = tx.send(WorkerMsg::Progress {
-                    done: i + 1,
-                    total: total_transfers,
-                    file: src_remote.clone(),
-                });
-                continue;
-            }
-            Err(e) => {
-                let _ = fs::remove_file(local_temp);
-                errors.push(format!(
-                    "{}: download verification error: {}",
-                    src_remote, e
-                ));
-                let _ = tx.send(WorkerMsg::Progress {
-                    done: i + 1,
-                    total: total_transfers,
-                    file: src_remote.clone(),
-                });
-                continue;
-            }
-        }
-
-        // Upload to destination via rsync
-        let ul_result = Command::new("rsync")
-            .args(["-az", "--checksum"])
-            .arg("-e")
-            .arg(ssh_cmd)
-            .arg(local_temp)
-            .arg(format!("{}:{}", dst_host, rsync_escape_remote(&dst_remote)))
-            .status();
-        if !matches!(ul_result, Ok(s) if s.success()) {
-            let _ = fs::remove_file(local_temp);
-            errors.push(format!("{}: rsync upload to destination failed", src_remote));
-            let _ = tx.send(WorkerMsg::Progress {
-                done: i + 1,
-                total: total_transfers,
-                file: src_remote.clone(),
-            });
-            continue;
-        }
-
-        // Verify upload
-        match verify_remote_hash(local_temp, dst_host, &ctl, &dst_remote) {
-            Ok(true) => {
-                copied += 1;
-                let _ = fs::remove_file(local_temp);
-                if do_move {
-                    let rm_result = Command::new("ssh")
-                        .args(&ctl)
-                        .arg(src_host)
-                        .arg(format!("rm -f {}", shell_quote(src_remote)))
-                        .status();
-                    if !matches!(rm_result, Ok(s) if s.success()) {
-                        errors.push(format!(
-                            "{}: transferred and verified but failed to delete from source",
-                            src_remote
-                        ));
-                    }
-                }
-            }
-            Ok(false) => {
-                let _ = fs::remove_file(local_temp);
-                let _ = Command::new("ssh")
-                    .args(&ctl)
-                    .arg(dst_host)
-                    .arg(format!("rm -f {}", shell_quote(&dst_remote)))
-                    .status();
-                errors.push(format!(
-                    "{}: upload integrity check failed — hash mismatch (source retained, dest copy removed)",
-                    src_remote
-                ));
-            }
-            Err(e) => {
-                let _ = fs::remove_file(local_temp);
-                if do_move {
-                    errors.push(format!(
-                        "{}: uploaded but verification failed: {} (source retained)",
-                        src_remote, e
-                    ));
-                } else {
-                    errors.push(format!(
-                        "{}: uploaded but could not verify: {}",
-                        src_remote, e
-                    ));
-                }
-            }
-        }
-
-        let _ = tx.send(WorkerMsg::Progress {
-            done: i + 1,
-            total: total_transfers,
-            file: src_remote.clone(),
-        });
+        false
     }
 
-    let _ = fs::remove_dir_all(&temp_dir);
+    fn end_line(&mut self, status: &str, message: Option<&str>) {
+        let mut l = self.line("run_ended");
+        l.text("status", status)
+            .number("copied", self.copied as u64)
+            .number("skipped", self.skipped.len() as u64)
+            .number("errors", self.errors.len() as u64)
+            .number("excluded_files", self.excluded_files as u64)
+            .number("excluded_dirs", self.excluded_dirs as u64);
+        if let Some(m) = message {
+            l.text("message", m);
+        }
+        self.write(l);
+        if let Some(f) = self.file.as_mut() {
+            let _ = f.sync_all();
+        }
+        self.ended = true;
+    }
 
-    let _ = tx.send(WorkerMsg::Finished {
-        copied,
-        skipped,
-        excluded_files,
-        excluded_dirs,
-        errors,
-    });
+    fn summary(&mut self) -> RunSummary {
+        RunSummary {
+            copied: self.copied,
+            skipped: std::mem::take(&mut self.skipped),
+            excluded_files: self.excluded_files,
+            excluded_dirs: self.excluded_dirs,
+            errors: std::mem::take(&mut self.errors),
+            log: self.log_path(),
+        }
+    }
+
+    fn finish(&mut self) {
+        self.end_line("finished", None);
+        let summary = self.summary();
+        let _ = self.tx.send(WorkerMsg::Finished(summary));
+    }
+
+    fn cancel(&mut self) {
+        self.end_line("cancelled", None);
+        let summary = self.summary();
+        let _ = self.tx.send(WorkerMsg::Cancelled(summary));
+    }
+
+    /// End the run with an error that stopped it as a whole (not one file).
+    fn fail_run(&mut self, message: String) {
+        self.end_line("error", Some(&message));
+        let log = self.log_path();
+        let _ = self.tx.send(WorkerMsg::Error { message, log });
+    }
+
+    fn end_if_still_open(&mut self) {
+        if !self.ended {
+            self.fail_run("The transfer stopped without reporting a result.".to_string());
+        }
+    }
 }
 
-/// Create a temporary directory for relay transfers.
-fn tempdir_for_relay() -> std::io::Result<PathBuf> {
-    let dir = std::env::temp_dir().join(format!("kosmokopy_relay_{}", std::process::id()));
-    fs::create_dir_all(&dir)?;
-    Ok(dir)
+impl Drop for TransferLog {
+    /// If the run is abandoned without ending (a panic, for example), the log
+    /// still gets a last line saying so.
+    fn drop(&mut self) {
+        if !self.ended {
+            self.end_line("interrupted", Some("the program stopped before the run finished"));
+        }
+    }
 }
 
-// ── SHA-256 hashing for remote transfer verification ───────────────────
+/// Builds one JSON object on a single line.
+struct JsonLine(String);
 
-/// Compute SHA-256 hash of a local file, returned as a lowercase hex string.
+impl JsonLine {
+    fn new() -> Self {
+        JsonLine(String::from("{"))
+    }
+
+    fn key(&mut self, key: &str) {
+        if self.0.len() > 1 {
+            self.0.push(',');
+        }
+        push_json_string(&mut self.0, key);
+        self.0.push(':');
+    }
+
+    fn text(&mut self, key: &str, value: &str) -> &mut Self {
+        self.key(key);
+        push_json_string(&mut self.0, value);
+        self
+    }
+
+    fn text_or_null(&mut self, key: &str, value: Option<&str>) -> &mut Self {
+        match value {
+            Some(v) => self.text(key, v),
+            None => {
+                self.key(key);
+                self.0.push_str("null");
+                self
+            }
+        }
+    }
+
+    fn number(&mut self, key: &str, value: u64) -> &mut Self {
+        self.key(key);
+        self.0.push_str(&value.to_string());
+        self
+    }
+
+    fn flag(&mut self, key: &str, value: bool) -> &mut Self {
+        self.key(key);
+        self.0.push_str(if value { "true" } else { "false" });
+        self
+    }
+
+    fn list(&mut self, key: &str, values: &[String]) -> &mut Self {
+        self.key(key);
+        self.0.push('[');
+        for (i, v) in values.iter().enumerate() {
+            if i > 0 {
+                self.0.push(',');
+            }
+            push_json_string(&mut self.0, v);
+        }
+        self.0.push(']');
+        self
+    }
+
+    fn finish(mut self) -> String {
+        self.0.push('}');
+        self.0
+    }
+}
+
+/// Append `s` to `out` as a quoted JSON string.
+fn push_json_string(out: &mut String, s: &str) {
+    out.push('"');
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+}
+
+/// Turn a count of days since 1970-01-01 into (year, month, day) in the
+/// Gregorian calendar. This is Howard Hinnant's "civil_from_days" algorithm.
+fn civil_from_days(days: i64) -> (i64, u32, u32) {
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let month = (if mp < 10 { mp + 3 } else { mp - 9 }) as u32;
+    let year = yoe + era * 400 + if month <= 2 { 1 } else { 0 };
+    (year, month, day)
+}
+
+/// (year, month, day, hour, minute, second, millisecond) in UTC.
+fn utc_parts(t: SystemTime) -> (i64, u32, u32, u32, u32, u32, u32) {
+    let since = t.duration_since(UNIX_EPOCH).unwrap_or_default();
+    let secs = since.as_secs() as i64;
+    let (year, month, day) = civil_from_days(secs.div_euclid(86_400));
+    let rem = secs.rem_euclid(86_400);
+    (
+        year,
+        month,
+        day,
+        (rem / 3_600) as u32,
+        ((rem % 3_600) / 60) as u32,
+        (rem % 60) as u32,
+        since.subsec_millis(),
+    )
+}
+
+/// UTC time for log lines, for example 2026-12-14T13:45:02.123Z.
+fn iso_utc(t: SystemTime) -> String {
+    let (y, mo, d, h, mi, s, ms) = utc_parts(t);
+    format!("{:04}-{:02}-{:02}T{:02}:{:02}:{:02}.{:03}Z", y, mo, d, h, mi, s, ms)
+}
+
+/// UTC time for log file names, for example 2026-12-14_134502Z.
+fn file_stamp(t: SystemTime) -> String {
+    let (y, mo, d, h, mi, s, _) = utc_parts(t);
+    format!("{:04}-{:02}-{:02}_{:02}{:02}{:02}Z", y, mo, d, h, mi, s)
+}
+
+/// Where run logs are kept: the folder named by KOSMOKOPY_LOG_DIR if it is
+/// set; otherwise ~/Library/Logs/Kosmokopy on macOS, and
+/// $XDG_STATE_HOME/kosmokopy (normally ~/.local/state/kosmokopy) elsewhere.
+fn transfer_log_dir() -> PathBuf {
+    if let Some(dir) = std::env::var_os("KOSMOKOPY_LOG_DIR").filter(|d| !d.is_empty()) {
+        return PathBuf::from(dir);
+    }
+    let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."));
+    if cfg!(target_os = "macos") {
+        home.join("Library").join("Logs").join("Kosmokopy")
+    } else {
+        std::env::var_os("XDG_STATE_HOME")
+            .filter(|d| !d.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home.join(".local").join("state"))
+            .join("kosmokopy")
+    }
+}
+
+fn machine_name() -> String {
+    Command::new("hostname")
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| std::env::var("HOSTNAME").ok())
+        .unwrap_or_else(|| "unknown".to_string())
+}
+
+// -- Small helpers used by the transfers -------------------------------------
+
+/// Options for every ssh, scp and rsync call: reuse one connection per host.
+const SSH_CTL: [&str; 6] = [
+    "-o", "ControlMaster=auto",
+    "-o", "ControlPath=/tmp/kosmokopy_ssh_%h_%p_%r",
+    "-o", "ControlPersist=60",
+];
+
+/// The same options as one command, for rsync's -e.
+const RSYNC_SSH: &str =
+    "ssh -o ControlMaster=auto -o ControlPath=/tmp/kosmokopy_ssh_%h_%p_%r -o ControlPersist=60";
+
+fn remote_label(host: &str, path: &str) -> String {
+    format!("{}:{}", host, path)
+}
+
+fn remote_labels(host: &str, paths: &[String]) -> Vec<String> {
+    paths.iter().map(|p| remote_label(host, p)).collect()
+}
+
+fn file_size(path: &Path) -> Option<u64> {
+    fs::metadata(path).ok().map(|m| m.len())
+}
+
+fn ssh_check(host: &str) -> Result<(), String> {
+    match Command::new("ssh").args(SSH_CTL).args([host, "echo ok"]).output() {
+        Ok(o) if o.status.success() => Ok(()),
+        Ok(o) => Err(format!(
+            "SSH connection to '{}' failed: {}",
+            host,
+            String::from_utf8_lossy(&o.stderr).trim()
+        )),
+        Err(e) => Err(format!("Could not run ssh: {}", e)),
+    }
+}
+
+fn rsync_check() -> Result<(), String> {
+    match Command::new("rsync").arg("--version").output() {
+        Ok(o) if o.status.success() => Ok(()),
+        _ => Err("rsync is not installed or not found in PATH".to_string()),
+    }
+}
+
+/// Create these folders on a remote host, in one ssh call.
+fn remote_mkdirs(host: &str, dirs: &HashSet<String>) -> Result<(), String> {
+    let quoted: Vec<String> = dirs.iter().map(|d| shell_quote(d)).collect();
+    match Command::new("ssh")
+        .args(SSH_CTL)
+        .arg(host)
+        .arg(format!("mkdir -p {}", quoted.join(" ")))
+        .output()
+    {
+        Ok(o) if o.status.success() => Ok(()),
+        Ok(o) => Err(String::from_utf8_lossy(&o.stderr).trim().to_string()),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+/// Every file already under `base` on a remote host. The routines that copy
+/// to a remote host add each file they write to this set, so a later file in
+/// the same run with the same destination path is treated as a clash.
+fn remote_existing_files(host: &str, base: &str) -> HashSet<String> {
+    match Command::new("ssh")
+        .args(SSH_CTL)
+        .arg(host)
+        .arg(format!("find {} -type f 2>/dev/null", shell_quote(base)))
+        .output()
+    {
+        Ok(o) => String::from_utf8_lossy(&o.stdout).lines().map(|l| l.to_string()).collect(),
+        Err(_) => HashSet::new(),
+    }
+}
+
+/// Delete one file on a remote host; true if that worked.
+fn ssh_rm(host: &str, path: &str) -> bool {
+    matches!(
+        Command::new("ssh")
+            .args(SSH_CTL)
+            .arg(host)
+            .arg(format!("rm -f {}", shell_quote(path)))
+            .status(),
+        Ok(s) if s.success()
+    )
+}
+
+/// One end of a single-file copy: a path on this machine or on a remote host.
+enum Location<'a> {
+    Local(&'a Path),
+    Remote { host: &'a str, path: &'a str },
+}
+
+/// Copy one file with scp (the standard method) or rsync, where at least one
+/// end is on a remote host.
+fn copy_with(method: TransferMethod, from: Location, to: Location) -> Result<(), String> {
+    let arg = |l: &Location| -> std::ffi::OsString {
+        match l {
+            Location::Local(p) => p.as_os_str().to_os_string(),
+            Location::Remote { host, path } => match method {
+                TransferMethod::Standard => remote_label(host, path).into(),
+                TransferMethod::Rsync => remote_label(host, &rsync_escape_remote(path)).into(),
+            },
+        }
+    };
+    let (tool, status) = match method {
+        TransferMethod::Standard => (
+            "scp",
+            Command::new("scp").args(SSH_CTL).arg("-q").arg(arg(&from)).arg(arg(&to)).status(),
+        ),
+        TransferMethod::Rsync => (
+            "rsync",
+            Command::new("rsync")
+                .args(["-az", "--checksum"])
+                .arg("-e")
+                .arg(RSYNC_SSH)
+                .arg(arg(&from))
+                .arg(arg(&to))
+                .status(),
+        ),
+    };
+    match status {
+        Ok(s) if s.success() => Ok(()),
+        Ok(s) => Err(format!("{} failed (exit code {})", tool, s.code().unwrap_or(-1))),
+        Err(e) => Err(format!("could not run {}: {}", tool, e)),
+    }
+}
+
+/// A folder on this machine where remote to remote transfers stage each file
+/// on its way through. It is removed when the run ends, however it ends.
+struct RelayDir(PathBuf);
+
+impl RelayDir {
+    fn create() -> std::io::Result<RelayDir> {
+        let dir = std::env::temp_dir().join(format!("kosmokopy_relay_{}", std::process::id()));
+        fs::create_dir_all(&dir)?;
+        Ok(RelayDir(dir))
+    }
+}
+
+impl Drop for RelayDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+/// A remote source file's path relative to the source folder, and whether the
+/// source was that single file (then the path is just its name).
+fn remote_relative(remote_file: &str, src_base: &str) -> Option<(String, bool)> {
+    if remote_file == src_base {
+        return Path::new(remote_file)
+            .file_name()
+            .map(|n| (n.to_string_lossy().to_string(), true));
+    }
+    remote_file
+        .strip_prefix(&format!("{}/", src_base))
+        .map(|rel| (rel.to_string(), false))
+}
+
+/// When copying to a remote host, decide where a file goes given the files
+/// already there. None means the file was skipped (and has been recorded).
+fn resolve_remote_clash(
+    planned: &str,
+    host: &str,
+    conflict_mode: ConflictMode,
+    existing: &HashSet<String>,
+    ev: FileEvent,
+    rec: &mut TransferLog,
+) -> Option<(String, FileEvent)> {
+    if !existing.contains(planned) {
+        return Some((planned.to_string(), ev.to(remote_label(host, planned))));
+    }
+    match conflict_mode {
+        ConflictMode::Skip => {
+            rec.skipped(ev.to(remote_label(host, planned)), "already exists at destination");
+            None
+        }
+        ConflictMode::Rename => {
+            let unique = find_unique_remote_path_from_set(planned, existing);
+            let ev = ev.renamed_from(remote_label(host, planned)).to(remote_label(host, &unique));
+            Some((unique, ev))
+        }
+        ConflictMode::Overwrite => Some((
+            planned.to_string(),
+            ev.to(remote_label(host, planned)).replaced_existing(),
+        )),
+    }
+}
+
+// -- File checks ----------------------------------------------------------------
+
+/// Compare two local files byte by byte, computing the SHA-256 of their
+/// content on the way. Ok(Some(hash)) when they are identical, Ok(None) when
+/// they differ.
+fn compare_files(a: &Path, b: &Path) -> std::io::Result<Option<String>> {
+    if fs::metadata(a)?.len() != fs::metadata(b)?.len() {
+        return Ok(None);
+    }
+    let mut fa = fs::File::open(a)?;
+    let mut fb = fs::File::open(b)?;
+    let mut hasher = Sha256::new();
+    let mut buf_a = vec![0u8; 65_536];
+    let mut buf_b = vec![0u8; 65_536];
+    loop {
+        let n_a = read_full(&mut fa, &mut buf_a)?;
+        let n_b = read_full(&mut fb, &mut buf_b)?;
+        if n_a != n_b || buf_a[..n_a] != buf_b[..n_b] {
+            return Ok(None);
+        }
+        if n_a == 0 {
+            return Ok(Some(format!("{:x}", hasher.finalize())));
+        }
+        hasher.update(&buf_a[..n_a]);
+    }
+}
+
+/// Fill `buf` from `f`, stopping early only at the end of the file.
+fn read_full(f: &mut fs::File, buf: &mut [u8]) -> std::io::Result<usize> {
+    let mut n = 0;
+    while n < buf.len() {
+        let k = f.read(&mut buf[n..])?;
+        if k == 0 {
+            break;
+        }
+        n += k;
+    }
+    Ok(n)
+}
+
+/// SHA-256 of a local file, as lowercase hex.
 fn compute_sha256_local(path: &Path) -> std::io::Result<String> {
     let mut file = fs::File::open(path)?;
     let mut hasher = Sha256::new();
-    let mut buf = [0u8; 8192];
+    let mut buf = vec![0u8; 65_536];
     loop {
         let n = file.read(&mut buf)?;
         if n == 0 {
@@ -3786,16 +2741,15 @@ fn compute_sha256_local(path: &Path) -> std::io::Result<String> {
     Ok(format!("{:x}", hasher.finalize()))
 }
 
-/// Compute SHA-256 hash of a remote file via SSH.
-/// Tries sha256sum first, then falls back to shasum -a 256.
-fn compute_sha256_remote(host: &str, ctl: &[&str], remote_path: &str) -> Result<String, String> {
+/// SHA-256 of a remote file, using sha256sum or, failing that, shasum -a 256.
+fn compute_sha256_remote(host: &str, remote_path: &str) -> Result<String, String> {
     let cmd = format!(
         "sha256sum {} 2>/dev/null || shasum -a 256 {} 2>/dev/null",
         shell_quote(remote_path),
         shell_quote(remote_path)
     );
     let output = Command::new("ssh")
-        .args(ctl)
+        .args(SSH_CTL)
         .arg(host)
         .arg(&cmd)
         .output()
@@ -3808,321 +2762,873 @@ fn compute_sha256_remote(host: &str, ctl: &[&str], remote_path: &str) -> Result<
         ));
     }
 
+    // Both tools print "<hash>  <filename>".
     let stdout = String::from_utf8_lossy(&output.stdout);
-    // Both sha256sum and shasum output: <hash>  <filename>
     let hash = stdout
-        .trim()
         .split_whitespace()
         .next()
         .ok_or_else(|| "Could not parse remote hash output".to_string())?;
-
-    Ok(hash.to_lowercase().to_string())
+    Ok(hash.to_lowercase())
 }
 
-/// Verify a local file against a remote file by comparing SHA-256 hashes.
-fn verify_remote_hash(
-    local: &Path,
-    host: &str,
-    ctl: &[&str],
-    remote: &str,
-) -> Result<bool, String> {
-    let local_hash =
-        compute_sha256_local(local).map_err(|e| format!("local hash error: {}", e))?;
-    let remote_hash = compute_sha256_remote(host, ctl, remote)?;
-    Ok(local_hash == remote_hash)
+/// Compare a local file with a remote one by SHA-256. Ok(Some(hash)) when they
+/// match, Ok(None) when they differ.
+fn verify_remote_hash(local: &Path, host: &str, remote: &str) -> Result<Option<String>, String> {
+    let local_hash = compute_sha256_local(local).map_err(|e| format!("local hash error: {}", e))?;
+    let remote_hash = compute_sha256_remote(host, remote)?;
+    Ok(if local_hash == remote_hash { Some(local_hash) } else { None })
 }
 
-// ── Worker thread (remote via rsync) ───────────────────────────────────
+// -- Local folder to local folder (standard copy or rsync) -------------------
 
-fn run_remote_rsync_worker(
-    source: SourceSelection,
-    host: &str,
-    remote_base: &str,
-    do_move: bool,
-    conflict_mode: ConflictMode,
-    strip_spaces: bool,
-    transfer_mode: TransferMode,
+fn run_local_to_local_worker(
+    source: &SourceSelection,
+    dst: &str,
+    s: Settings,
     patterns: &[String],
-    cancel_flag: Arc<AtomicBool>,
-    tx: mpsc::Sender<WorkerMsg>,
+    cancel_flag: &AtomicBool,
+    rec: &mut TransferLog,
 ) {
-    // SSH options — reused for direct ssh calls and passed to rsync via -e
-    let ctl = [
-        "-o", "ControlMaster=auto",
-        "-o", "ControlPath=/tmp/kosmokopy_ssh_%h_%p_%r",
-        "-o", "ControlPersist=60",
-    ];
-    let ssh_cmd = "ssh -o ControlMaster=auto -o ControlPath=/tmp/kosmokopy_ssh_%h_%p_%r -o ControlPersist=60";
-
-    // Quick connectivity check
-    let check = Command::new("ssh")
-        .args(&ctl)
-        .args([host, "echo ok"])
-        .output();
-    match check {
-        Ok(o) if o.status.success() => {}
-        Ok(o) => {
-            let msg = String::from_utf8_lossy(&o.stderr);
-            let _ = tx.send(WorkerMsg::Error(format!(
-                "SSH connection to '{}' failed: {}",
-                host,
-                msg.trim()
-            )));
-            return;
-        }
-        Err(e) => {
-            let _ = tx.send(WorkerMsg::Error(format!(
-                "Could not run ssh command: {}",
-                e
-            )));
+    if s.method == TransferMethod::Rsync {
+        if let Err(e) = rsync_check() {
+            rec.fail_run(e);
             return;
         }
     }
 
-    // Check that rsync is available locally
-    match Command::new("rsync").arg("--version").output() {
-        Ok(o) if o.status.success() => {}
-        _ => {
-            let _ = tx.send(WorkerMsg::Error(
-                "rsync is not installed or not found in PATH".to_string(),
-            ));
+    let dst_path = PathBuf::from(dst);
+    if !dst_path.exists() {
+        if let Err(e) = fs::create_dir_all(&dst_path) {
+            rec.fail_run(format!("Failed to create destination directory: {}", e));
             return;
         }
     }
 
-    // Collect files locally
-    let (files, excluded_files, excluded_dirs) = match collect_files(&source, patterns) {
-        Ok(v) => v,
+    let collected = match collect_files(source, patterns) {
+        Ok(c) => c,
         Err(e) => {
-            let _ = tx.send(WorkerMsg::Error(e));
+            rec.fail_run(e);
             return;
         }
     };
+    rec.excluded(&collected.excluded_files, &collected.excluded_dirs);
 
-    let total = files.len();
-    if total == 0 {
-        let _ = tx.send(WorkerMsg::Finished {
-            copied: 0,
-            skipped: vec![],
-            excluded_files,
-            excluded_dirs,
-            errors: vec![],
-        });
-        return;
-    }
-
-    let src_dir = match &source {
-        SourceSelection::Directory(d) => Some(d.clone()),
+    // The source folder matters only in "Folders and files" mode.
+    let src_dir = match source {
+        SourceSelection::Directory(d) => Some(d.as_path()),
         _ => None,
     };
 
-    // Build list of (local_path, remote_path) pairs
+    let total = collected.files.len();
+    for (i, file_path) in collected.files.iter().enumerate() {
+        if rec.stop_requested(cancel_flag) {
+            return;
+        }
+        let ev = FileEvent::new(file_path.display().to_string());
+        match local_destination(src_dir, s, &dst_path, file_path) {
+            Ok(dest) => local_transfer_one(file_path, dest, s, ev, rec),
+            Err(reason) => rec.skipped(ev, reason),
+        }
+        rec.progress(i + 1, total, &file_path.to_string_lossy());
+    }
+    rec.finish();
+}
+
+/// Where a local source file goes in a local destination folder.
+fn local_destination(src_dir: Option<&Path>, s: Settings, dst_path: &Path, file_path: &Path) -> Result<PathBuf, String> {
+    let dest = match (src_dir, s.transfer_mode) {
+        // "Folders and files": keep the folder structure, under the source folder's name.
+        (Some(sd), TransferMode::FoldersAndFiles) => match file_path.strip_prefix(sd) {
+            Ok(rel) => dst_path.join(sd.file_name().unwrap_or(sd.as_os_str())).join(rel),
+            Err(_) => return Err("outside source directory".to_string()),
+        },
+        // "Files only", or individual files: everything goes straight into the destination.
+        _ => match file_path.file_name() {
+            Some(name) => dst_path.join(name),
+            None => return Err("no filename".to_string()),
+        },
+    };
+    Ok(if s.strip_spaces { strip_spaces_from_path(dst_path, &dest) } else { dest })
+}
+
+/// Copy or move one file between local folders, and record what happened.
+fn local_transfer_one(file_path: &Path, dest: PathBuf, s: Settings, ev: FileEvent, rec: &mut TransferLog) {
+    if let Some(parent) = dest.parent() {
+        if let Err(e) = fs::create_dir_all(parent) {
+            rec.failed(ev.to(dest.display().to_string()), e.to_string());
+            return;
+        }
+    }
+
+    let mut dest = dest;
+    let mut ev = ev;
+    if dest.exists() {
+        match compare_files(file_path, &dest) {
+            Ok(Some(hash)) => {
+                // An identical file is already there.
+                let ev = ev.to(dest.display().to_string()).size(file_size(file_path)).sha256(hash);
+                if !s.do_move {
+                    rec.skipped(ev, "identical at destination");
+                    return;
+                }
+                match fs::remove_file(file_path) {
+                    Ok(()) => rec.copied(ev.moved().note(
+                        "an identical copy was already at the destination, so only the source was deleted",
+                    )),
+                    Err(e) => rec.failed(ev, format!("identical at destination but failed to delete source: {}", e)),
+                }
+                return;
+            }
+            Ok(None) => match s.conflict_mode {
+                ConflictMode::Skip => {
+                    rec.skipped(ev.to(dest.display().to_string()), "different version exists at destination");
+                    return;
+                }
+                ConflictMode::Rename => {
+                    let unique = find_unique_local_path(&dest);
+                    ev = ev.renamed_from(dest.display().to_string());
+                    dest = unique;
+                }
+                ConflictMode::Overwrite => ev = ev.replaced_existing(),
+            },
+            Err(e) => {
+                rec.failed(ev.to(dest.display().to_string()), format!("could not compare with destination: {}", e));
+                return;
+            }
+        }
+    }
+    let ev = ev.to(dest.display().to_string());
+
+    // A move within one file system just renames the file: no copy is made,
+    // so there is no copy to check.
+    if s.do_move && fs::rename(file_path, &dest).is_ok() {
+        let ev = ev.size(file_size(&dest));
+        let ev = match compute_sha256_local(&dest) {
+            Ok(hash) => ev.sha256(hash),
+            Err(_) => ev,
+        };
+        rec.copied(ev.moved());
+        return;
+    }
+
+    let copy_result = match s.method {
+        TransferMethod::Standard => fs::copy(file_path, &dest).map(|_| ()).map_err(|e| e.to_string()),
+        TransferMethod::Rsync => match Command::new("rsync").args(["-a", "--checksum"]).arg(file_path).arg(&dest).status() {
+            Ok(st) if st.success() => Ok(()),
+            Ok(st) => Err(format!("rsync failed (exit code {})", st.code().unwrap_or(-1))),
+            Err(e) => Err(e.to_string()),
+        },
+    };
+    if let Err(e) = copy_result {
+        rec.failed(ev, e);
+        return;
+    }
+
+    // Check the copy byte by byte before reporting it (or deleting the source).
+    match compare_files(file_path, &dest) {
+        Ok(Some(hash)) => {
+            let ev = ev.size(file_size(&dest)).sha256(hash);
+            if !s.do_move {
+                rec.copied(ev);
+                return;
+            }
+            match fs::remove_file(file_path) {
+                Ok(()) => rec.copied(ev.moved()),
+                Err(e) => rec.copied_but_source_kept(ev, format!("transferred and verified but failed to delete source: {}", e)),
+            }
+        }
+        Ok(None) => {
+            let _ = fs::remove_file(&dest);
+            rec.failed(ev, if s.do_move {
+                "integrity check failed: byte comparison mismatch (original retained, copy removed)"
+            } else {
+                "integrity check failed: byte comparison mismatch (copy removed)"
+            });
+        }
+        Err(e) => rec.failed(ev, if s.do_move {
+            format!("transferred but verification failed: {} (original retained)", e)
+        } else {
+            format!("transferred but could not verify: {}", e)
+        }),
+    }
+}
+
+// -- Local files to a remote host (scp or rsync) ------------------------------
+
+fn run_local_to_remote_worker(
+    source: &SourceSelection,
+    host: &str,
+    remote_base: &str,
+    s: Settings,
+    patterns: &[String],
+    cancel_flag: &AtomicBool,
+    rec: &mut TransferLog,
+) {
+    if let Err(e) = ssh_check(host) {
+        rec.fail_run(e);
+        return;
+    }
+    if s.method == TransferMethod::Rsync {
+        if let Err(e) = rsync_check() {
+            rec.fail_run(e);
+            return;
+        }
+    }
+
+    let collected = match collect_files(source, patterns) {
+        Ok(c) => c,
+        Err(e) => {
+            rec.fail_run(e);
+            return;
+        }
+    };
+    rec.excluded(&collected.excluded_files, &collected.excluded_dirs);
+    if collected.files.is_empty() {
+        rec.finish();
+        return;
+    }
+
+    let src_dir = match source {
+        SourceSelection::Directory(d) => Some(d.as_path()),
+        _ => None,
+    };
+
+    // Work out every file's remote path first, so all folders can be made in one call.
     let remote_base = remote_base.trim_end_matches('/');
-    let mut transfers: Vec<(PathBuf, String)> = Vec::new();
+    let mut transfers: Vec<(&PathBuf, String)> = Vec::new();
     let mut remote_dirs: HashSet<String> = HashSet::new();
     remote_dirs.insert(remote_base.to_string());
-    let mut early_skipped: Vec<String> = Vec::new();
 
-    for file_path in &files {
-        let rel_dest = match (&src_dir, transfer_mode) {
+    for file_path in &collected.files {
+        let rel = match (src_dir, s.transfer_mode) {
             (Some(sd), TransferMode::FoldersAndFiles) => match file_path.strip_prefix(sd) {
                 Ok(rel) => {
                     let root = sd.file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_default();
-                    if root.is_empty() { rel.to_string_lossy().to_string() }
-                    else { format!("{}/{}", root, rel.to_string_lossy()) }
+                    if root.is_empty() {
+                        rel.to_string_lossy().to_string()
+                    } else {
+                        format!("{}/{}", root, rel.to_string_lossy())
+                    }
                 }
                 Err(_) => {
-                    early_skipped.push(format!(
-                        "{}: outside source directory",
-                        file_path.display()
-                    ));
+                    rec.skipped(FileEvent::new(file_path.display().to_string()), "outside source directory");
                     continue;
                 }
             },
             _ => match file_path.file_name() {
                 Some(f) => f.to_string_lossy().to_string(),
                 None => {
-                    early_skipped.push(format!("{}: no filename", file_path.display()));
+                    rec.skipped(FileEvent::new(file_path.display().to_string()), "no filename");
                     continue;
                 }
             },
         };
-        let remote_file = format!("{}/{}", remote_base, rel_dest);
-        let remote_file = if strip_spaces {
-            remote_file
-                .split('/')
-                .map(|c| c.replace(' ', ""))
-                .collect::<Vec<_>>()
-                .join("/")
-        } else {
-            remote_file
-        };
+        // Spaces go from what is copied, never from the destination folder typed in.
+        let rel = if s.strip_spaces { rel.replace(' ', "") } else { rel };
+        let remote_file = format!("{}/{}", remote_base, rel);
         if let Some(parent) = Path::new(&remote_file).parent() {
             remote_dirs.insert(parent.to_string_lossy().to_string());
         }
-        transfers.push((file_path.clone(), remote_file));
+        transfers.push((file_path, remote_file));
     }
 
-    // Create all remote directories in one SSH call
-    let dirs_arg: Vec<String> = remote_dirs.iter().map(|d| shell_quote(d)).collect();
-    let mkdir_result = Command::new("ssh")
-        .args(&ctl)
-        .arg(host)
-        .arg(format!("mkdir -p {}", dirs_arg.join(" ")))
-        .output();
-    if let Ok(o) = &mkdir_result {
-        if !o.status.success() {
-            let msg = String::from_utf8_lossy(&o.stderr);
-            let _ = tx.send(WorkerMsg::Error(format!(
-                "Failed to create remote directories: {}",
-                msg.trim()
-            )));
+    if let Err(e) = remote_mkdirs(host, &remote_dirs) {
+        rec.fail_run(format!("Failed to create remote directories: {}", e));
+        return;
+    }
+
+    let mut existing = remote_existing_files(host, remote_base);
+    let total = transfers.len();
+    for (i, (local, planned)) in transfers.iter().enumerate() {
+        if rec.stop_requested(cancel_flag) {
+            return;
+        }
+        upload_one(local, planned, host, s, &mut existing, rec);
+        rec.progress(i + 1, total, &local.to_string_lossy());
+    }
+    rec.finish();
+}
+
+/// Send one local file to a remote host, check it, and record what happened.
+fn upload_one(local: &Path, planned: &str, host: &str, s: Settings, existing: &mut HashSet<String>, rec: &mut TransferLog) {
+    let ev = FileEvent::new(local.display().to_string());
+    let (remote, ev) = match resolve_remote_clash(planned, host, s.conflict_mode, existing, ev, rec) {
+        Some(x) => x,
+        None => return,
+    };
+    let ev = ev.size(file_size(local));
+
+    if let Err(e) = copy_with(s.method, Location::Local(local), Location::Remote { host, path: &remote }) {
+        rec.failed(ev, e);
+        return;
+    }
+    // The file is now there, so a later file in this run with the same path is a clash.
+    existing.insert(remote.clone());
+
+    match verify_remote_hash(local, host, &remote) {
+        Ok(Some(hash)) => {
+            let ev = ev.sha256(hash);
+            if !s.do_move {
+                rec.copied(ev);
+                return;
+            }
+            match fs::remove_file(local) {
+                Ok(()) => rec.copied(ev.moved()),
+                Err(e) => rec.copied_but_source_kept(ev, format!("transferred and verified but failed to delete local: {}", e)),
+            }
+        }
+        Ok(None) => {
+            // Hash mismatch: remove the bad remote copy and keep the source.
+            ssh_rm(host, &remote);
+            existing.remove(&remote);
+            rec.failed(ev, "integrity check failed: hash mismatch (original retained, remote copy removed)");
+        }
+        Err(e) => rec.failed(ev, if s.do_move {
+            format!("transferred but verification failed: {} (original retained)", e)
+        } else {
+            format!("transferred but could not verify: {}", e)
+        }),
+    }
+}
+
+// -- Remote host to a local folder (scp or rsync) ----------------------------
+
+fn run_remote_to_local_worker(
+    src_host: &str,
+    src_remote_base: &str,
+    local_dst: &str,
+    s: Settings,
+    patterns: &[String],
+    cancel_flag: &AtomicBool,
+    rec: &mut TransferLog,
+) {
+    if let Err(e) = ssh_check(src_host) {
+        rec.fail_run(e);
+        return;
+    }
+    if s.method == TransferMethod::Rsync {
+        if let Err(e) = rsync_check() {
+            rec.fail_run(e);
             return;
         }
     }
 
-    // If not overwriting, get list of existing remote files in one SSH call
-    let existing: HashSet<String> = if conflict_mode != ConflictMode::Overwrite {
-        let out = Command::new("ssh")
-            .args(&ctl)
-            .arg(host)
-            .arg(format!(
-                "find {} -type f 2>/dev/null",
-                shell_quote(remote_base)
-            ))
-            .output();
-        match out {
-            Ok(o) => String::from_utf8_lossy(&o.stdout)
-                .lines()
-                .map(|l| l.to_string())
-                .collect(),
-            Err(_) => HashSet::new(),
+    let collected = match collect_remote_files(src_host, src_remote_base, patterns) {
+        Ok(c) => c,
+        Err(e) => {
+            rec.fail_run(e);
+            return;
         }
-    } else {
-        HashSet::new()
+    };
+    rec.excluded(
+        &remote_labels(src_host, &collected.excluded_files),
+        &remote_labels(src_host, &collected.excluded_dirs),
+    );
+    if collected.files.is_empty() {
+        rec.finish();
+        return;
+    }
+
+    let dst_path = PathBuf::from(local_dst);
+    if !dst_path.exists() {
+        if let Err(e) = fs::create_dir_all(&dst_path) {
+            rec.fail_run(format!("Failed to create destination directory: {}", e));
+            return;
+        }
+    }
+
+    let src_base = src_remote_base.trim_end_matches('/');
+    let src_root_name = Path::new(src_base)
+        .file_name()
+        .map(|f| f.to_string_lossy().to_string())
+        .unwrap_or_default();
+
+    let total = collected.files.len();
+    for (i, remote_file) in collected.files.iter().enumerate() {
+        if rec.stop_requested(cancel_flag) {
+            return;
+        }
+        let ev = FileEvent::new(remote_label(src_host, remote_file));
+        match remote_relative(remote_file, src_base) {
+            Some((rel, is_single_file)) => {
+                let dest = match s.transfer_mode {
+                    // A single file goes straight into the destination, like a single local file.
+                    TransferMode::FoldersAndFiles => {
+                        if src_root_name.is_empty() || is_single_file {
+                            dst_path.join(&rel)
+                        } else {
+                            dst_path.join(&src_root_name).join(&rel)
+                        }
+                    }
+                    TransferMode::FilesOnly => match Path::new(&rel).file_name() {
+                        Some(name) => dst_path.join(name),
+                        None => dst_path.join(&rel),
+                    },
+                };
+                let dest = if s.strip_spaces { strip_spaces_from_path(&dst_path, &dest) } else { dest };
+                download_one(src_host, remote_file, dest, s, ev, rec);
+            }
+            None => rec.skipped(ev, "outside source directory"),
+        }
+        rec.progress(i + 1, total, remote_file);
+    }
+    rec.finish();
+}
+
+/// Fetch one remote file into a local folder, check it, and record what happened.
+fn download_one(src_host: &str, remote_file: &str, dest: PathBuf, s: Settings, ev: FileEvent, rec: &mut TransferLog) {
+    if let Some(parent) = dest.parent() {
+        if let Err(e) = fs::create_dir_all(parent) {
+            rec.failed(ev.to(dest.display().to_string()), e.to_string());
+            return;
+        }
+    }
+
+    let mut dest = dest;
+    let mut ev = ev;
+    if dest.exists() {
+        match s.conflict_mode {
+            ConflictMode::Skip => {
+                rec.skipped(ev.to(dest.display().to_string()), "already exists at destination");
+                return;
+            }
+            ConflictMode::Rename => {
+                let unique = find_unique_local_path(&dest);
+                ev = ev.renamed_from(dest.display().to_string());
+                dest = unique;
+            }
+            ConflictMode::Overwrite => ev = ev.replaced_existing(),
+        }
+    }
+    let ev = ev.to(dest.display().to_string());
+
+    if let Err(e) = copy_with(s.method, Location::Remote { host: src_host, path: remote_file }, Location::Local(&dest)) {
+        rec.failed(ev, format!("download from source failed: {}", e));
+        return;
+    }
+
+    match verify_remote_hash(&dest, src_host, remote_file) {
+        Ok(Some(hash)) => {
+            let ev = ev.size(file_size(&dest)).sha256(hash);
+            if !s.do_move {
+                rec.copied(ev);
+            } else if ssh_rm(src_host, remote_file) {
+                rec.copied(ev.moved());
+            } else {
+                rec.copied_but_source_kept(ev, "downloaded and verified but failed to delete from source");
+            }
+        }
+        Ok(None) => {
+            let _ = fs::remove_file(&dest);
+            rec.failed(ev, "download integrity check failed: hash mismatch (local copy removed)");
+        }
+        Err(e) => rec.failed(ev, if s.do_move {
+            format!("downloaded but verification failed: {} (source retained)", e)
+        } else {
+            format!("downloaded but could not verify: {}", e)
+        }),
+    }
+}
+
+// -- Remote host to remote host, through this machine (scp or rsync) --------
+
+#[allow(clippy::too_many_arguments)]
+fn run_remote_to_remote_worker(
+    src_host: &str,
+    src_remote_base: &str,
+    dst_host: &str,
+    dst_remote_base: &str,
+    s: Settings,
+    patterns: &[String],
+    cancel_flag: &AtomicBool,
+    rec: &mut TransferLog,
+) {
+    for host in [src_host, dst_host] {
+        if let Err(e) = ssh_check(host) {
+            rec.fail_run(e);
+            return;
+        }
+    }
+    if s.method == TransferMethod::Rsync {
+        if let Err(e) = rsync_check() {
+            rec.fail_run(e);
+            return;
+        }
+    }
+
+    let collected = match collect_remote_files(src_host, src_remote_base, patterns) {
+        Ok(c) => c,
+        Err(e) => {
+            rec.fail_run(e);
+            return;
+        }
+    };
+    rec.excluded(
+        &remote_labels(src_host, &collected.excluded_files),
+        &remote_labels(src_host, &collected.excluded_dirs),
+    );
+    if collected.files.is_empty() {
+        rec.finish();
+        return;
+    }
+
+    let relay = match RelayDir::create() {
+        Ok(d) => d,
+        Err(e) => {
+            rec.fail_run(format!("Failed to create temp directory: {}", e));
+            return;
+        }
     };
 
-    let total_transfers = transfers.len();
-    let mut copied = 0usize;
-    let mut skipped = early_skipped;
-    let mut errors: Vec<String> = Vec::new();
+    let src_base = src_remote_base.trim_end_matches('/');
+    let src_root_name = Path::new(src_base)
+        .file_name()
+        .map(|f| f.to_string_lossy().to_string())
+        .unwrap_or_default();
+    let dst_base = dst_remote_base.trim_end_matches('/');
 
-    for (i, (local, remote)) in transfers.iter().enumerate() {
-        if cancel_flag.load(Ordering::SeqCst) {
-            let _ = tx.send(WorkerMsg::Cancelled {
-                copied,
-                skipped,
-                excluded_files,
-                excluded_dirs,
-                errors,
-            });
-            return;
-        }
-        // Handle conflict if file exists remotely
-        let remote = if conflict_mode != ConflictMode::Overwrite && existing.contains(remote) {
-            match conflict_mode {
-                ConflictMode::Skip => {
-                    skipped.push(format!(
-                        "{}: already exists at destination",
-                        local.display()
-                    ));
-                    let _ = tx.send(WorkerMsg::Progress {
-                        done: i + 1,
-                        total: total_transfers,
-                        file: local.to_string_lossy().to_string(),
-                    });
-                    continue;
-                }
-                ConflictMode::Rename => {
-                    std::borrow::Cow::Owned(find_unique_remote_path_from_set(remote, &existing))
-                }
-                ConflictMode::Overwrite => unreachable!(),
+    // Work out every file's destination first, so all folders can be made in one call.
+    let mut transfers: Vec<(&String, String, PathBuf)> = Vec::new(); // (source, destination, staging copy)
+    let mut dst_dirs: HashSet<String> = HashSet::new();
+    dst_dirs.insert(dst_base.to_string());
+
+    for remote_file in &collected.files {
+        let (rel, is_single_file) = match remote_relative(remote_file, src_base) {
+            Some(x) => x,
+            None => {
+                rec.skipped(FileEvent::new(remote_label(src_host, remote_file)), "outside source directory");
+                continue;
             }
-        } else {
-            std::borrow::Cow::Borrowed(remote.as_str())
         };
-
-        // Transfer via rsync with checksum verification
-        let rsync_result = Command::new("rsync")
-            .args(["-az", "--checksum"])
-            .arg("-e")
-            .arg(ssh_cmd)
-            .arg(local)
-            .arg(format!("{}:{}", host, rsync_escape_remote(&remote)))
-            .status();
-
-        match rsync_result {
-            Ok(s) if s.success() => {
-                // rsync --checksum already verifies integrity during transfer,
-                // but we perform an additional SHA-256 comparison to be safe,
-                // especially before deleting source files in move mode.
-                match verify_remote_hash(local, host, &ctl, &remote) {
-                    Ok(true) => {
-                        copied += 1;
-                        if do_move {
-                            if let Err(e) = fs::remove_file(local) {
-                                errors.push(format!(
-                                    "{}: transferred and verified but failed to delete local: {}",
-                                    local.display(),
-                                    e
-                                ));
-                            }
-                        }
-                    }
-                    Ok(false) => {
-                        // Hash mismatch — remove corrupt remote copy, keep source
-                        let _ = Command::new("ssh")
-                            .args(&ctl)
-                            .arg(host)
-                            .arg(format!("rm -f {}", shell_quote(&remote)))
-                            .status();
-                        errors.push(format!(
-                            "{}: integrity check failed — hash mismatch (original retained, remote copy removed)",
-                            local.display()
-                        ));
-                    }
-                    Err(e) => {
-                        // Cannot verify — keep both, report error
-                        if do_move {
-                            errors.push(format!(
-                                "{}: transferred but verification failed: {} (original retained)",
-                                local.display(),
-                                e
-                            ));
-                        } else {
-                            errors.push(format!(
-                                "{}: transferred but could not verify: {}",
-                                local.display(),
-                                e
-                            ));
-                        }
-                    }
+        let dst_rel = match s.transfer_mode {
+            TransferMode::FoldersAndFiles => {
+                if src_root_name.is_empty() || is_single_file {
+                    rel.clone()
+                } else {
+                    format!("{}/{}", src_root_name, rel)
                 }
             }
-            Ok(s) => {
-                errors.push(format!(
-                    "{}: rsync failed (exit code {})",
-                    local.display(),
-                    s.code().unwrap_or(-1)
-                ));
-            }
-            Err(e) => {
-                errors.push(format!("{}: {}", local.display(), e));
-            }
+            TransferMode::FilesOnly => Path::new(&rel)
+                .file_name()
+                .map(|f| f.to_string_lossy().to_string())
+                .unwrap_or_else(|| rel.clone()),
+        };
+        // Spaces go from what is copied, never from the destination folder typed in.
+        let dst_rel = if s.strip_spaces { dst_rel.replace(' ', "") } else { dst_rel };
+        let dst_remote = format!("{}/{}", dst_base, dst_rel);
+        if let Some(parent) = Path::new(&dst_remote).parent() {
+            dst_dirs.insert(parent.to_string_lossy().to_string());
         }
-
-        let _ = tx.send(WorkerMsg::Progress {
-            done: i + 1,
-            total: total_transfers,
-            file: local.to_string_lossy().to_string(),
-        });
+        transfers.push((remote_file, dst_remote, relay.0.join(&rel)));
     }
 
-    let _ = tx.send(WorkerMsg::Finished {
-        copied,
-        skipped,
-        excluded_files,
-        excluded_dirs,
-        errors,
-    });
+    if let Err(e) = remote_mkdirs(dst_host, &dst_dirs) {
+        rec.fail_run(format!("Failed to create remote directories on destination: {}", e));
+        return;
+    }
+
+    let mut existing = remote_existing_files(dst_host, dst_base);
+    let total = transfers.len();
+    for (i, (src_remote, planned, staging)) in transfers.iter().enumerate() {
+        if rec.stop_requested(cancel_flag) {
+            return;
+        }
+        relay_one(src_host, src_remote, dst_host, planned, staging, s, &mut existing, rec);
+        rec.progress(i + 1, total, src_remote);
+    }
+    rec.finish();
+}
+
+/// Bring one file from the source host to this machine, check it, send it to
+/// the destination host, check it again, and record what happened.
+#[allow(clippy::too_many_arguments)]
+fn relay_one(
+    src_host: &str,
+    src_remote: &str,
+    dst_host: &str,
+    planned: &str,
+    staging: &Path,
+    s: Settings,
+    existing: &mut HashSet<String>,
+    rec: &mut TransferLog,
+) {
+    let ev = FileEvent::new(remote_label(src_host, src_remote));
+    let (dst_remote, ev) = match resolve_remote_clash(planned, dst_host, s.conflict_mode, existing, ev, rec) {
+        Some(x) => x,
+        None => return,
+    };
+
+    if let Some(parent) = staging.parent() {
+        if let Err(e) = fs::create_dir_all(parent) {
+            rec.failed(ev, format!("temp dir error: {}", e));
+            return;
+        }
+    }
+
+    // 1. Source host to this machine.
+    if let Err(e) = copy_with(s.method, Location::Remote { host: src_host, path: src_remote }, Location::Local(staging)) {
+        rec.failed(ev, format!("download from source failed: {}", e));
+        return;
+    }
+    match verify_remote_hash(staging, src_host, src_remote) {
+        Ok(Some(_)) => {}
+        Ok(None) => {
+            let _ = fs::remove_file(staging);
+            rec.failed(ev, "download integrity check failed: hash mismatch");
+            return;
+        }
+        Err(e) => {
+            let _ = fs::remove_file(staging);
+            rec.failed(ev, format!("download verification error: {}", e));
+            return;
+        }
+    }
+    let ev = ev.size(file_size(staging));
+
+    // 2. This machine to the destination host.
+    if let Err(e) = copy_with(s.method, Location::Local(staging), Location::Remote { host: dst_host, path: &dst_remote }) {
+        let _ = fs::remove_file(staging);
+        rec.failed(ev, format!("upload to destination failed: {}", e));
+        return;
+    }
+    // The file is now there, so a later file in this run with the same path is a clash.
+    existing.insert(dst_remote.clone());
+
+    let check = verify_remote_hash(staging, dst_host, &dst_remote);
+    let _ = fs::remove_file(staging);
+    match check {
+        Ok(Some(hash)) => {
+            let ev = ev.sha256(hash);
+            if !s.do_move {
+                rec.copied(ev);
+            } else if ssh_rm(src_host, src_remote) {
+                rec.copied(ev.moved());
+            } else {
+                rec.copied_but_source_kept(ev, "transferred and verified but failed to delete from source");
+            }
+        }
+        Ok(None) => {
+            // Hash mismatch: remove the bad copy and keep the source.
+            ssh_rm(dst_host, &dst_remote);
+            existing.remove(&dst_remote);
+            rec.failed(ev, "upload integrity check failed: hash mismatch (source retained, dest copy removed)");
+        }
+        Err(e) => rec.failed(ev, if s.do_move {
+            format!("uploaded but verification failed: {} (source retained)", e)
+        } else {
+            format!("uploaded but could not verify: {}", e)
+        }),
+    }
+}
+
+// -- Unit tests -----------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_folder(label: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "kosmokopy_unit_{}_{}_{}",
+            label,
+            std::process::id(),
+            RUN_COUNTER.fetch_add(1, Ordering::SeqCst)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn job() -> TransferJob {
+        TransferJob {
+            source: SourceSelection::Directory(PathBuf::from("/src/photos")),
+            destination: "host:/dst".to_string(),
+            settings: Settings {
+                do_move: false,
+                conflict_mode: ConflictMode::Rename,
+                strip_spaces: false,
+                transfer_mode: TransferMode::FilesOnly,
+                method: TransferMethod::Rsync,
+            },
+            patterns: vec!["/cache".to_string(), "~*.tmp".to_string()],
+        }
+    }
+
+    fn read_lines(path: &str) -> Vec<String> {
+        fs::read_to_string(path).unwrap().lines().map(|l| l.to_string()).collect()
+    }
+
+    #[test]
+    fn json_strings_are_escaped() {
+        let mut out = String::new();
+        push_json_string(&mut out, "a\"b\\c\nd\te\u{1}f\u{e9}");
+        assert_eq!(out, "\"a\\\"b\\\\c\\nd\\te\\u0001f\u{e9}\"");
+    }
+
+    #[test]
+    fn json_line_builds_one_object() {
+        let mut l = JsonLine::new();
+        l.text("a", "x").number("n", 3).flag("f", false).list("l", &["p".to_string(), "q".to_string()]).text_or_null("z", None);
+        assert_eq!(l.finish(), "{\"a\":\"x\",\"n\":3,\"f\":false,\"l\":[\"p\",\"q\"],\"z\":null}");
+    }
+
+    #[test]
+    fn dates_are_converted_correctly() {
+        assert_eq!(civil_from_days(0), (1970, 1, 1));
+        assert_eq!(civil_from_days(-1), (1969, 12, 31));
+        // 2000-02-29 and 2024-02-29 are leap days; 2100 is not a leap year.
+        assert_eq!(civil_from_days(11_016), (2000, 2, 29));
+        assert_eq!(civil_from_days(19_782), (2024, 2, 29));
+        assert_eq!(civil_from_days(47_540), (2100, 2, 28));
+        assert_eq!(civil_from_days(47_541), (2100, 3, 1));
+    }
+
+    #[test]
+    fn times_are_formatted_in_utc() {
+        let t = UNIX_EPOCH + std::time::Duration::from_millis(1_797_237_203_472);
+        assert_eq!(iso_utc(t), "2026-12-14T08:33:23.472Z");
+        assert_eq!(file_stamp(t), "2026-12-14_083323Z");
+    }
+
+    #[test]
+    fn unique_remote_names_skip_names_in_use() {
+        let mut existing: HashSet<String> = HashSet::new();
+        existing.insert("/d/same.txt".to_string());
+        assert_eq!(find_unique_remote_path_from_set("/d/same.txt", &existing), "/d/same_1.txt");
+        existing.insert("/d/same_1.txt".to_string());
+        assert_eq!(find_unique_remote_path_from_set("/d/same.txt", &existing), "/d/same_2.txt");
+    }
+
+    #[test]
+    fn remote_clash_sees_files_written_earlier_in_the_run() {
+        let dir = temp_folder("clash");
+        let (tx, _rx) = mpsc::channel();
+        let mut rec = TransferLog::start(&dir, &job(), "test", tx).unwrap();
+        let mut existing: HashSet<String> = HashSet::new();
+
+        // The first file takes the name; once written it is in the set.
+        let (first, _) = resolve_remote_clash("/d/same.txt", "h", ConflictMode::Rename, &existing, FileEvent::new("a".into()), &mut rec).unwrap();
+        assert_eq!(first, "/d/same.txt");
+        existing.insert(first);
+
+        // The second file with that name is renamed, or skipped.
+        let (second, ev) = resolve_remote_clash("/d/same.txt", "h", ConflictMode::Rename, &existing, FileEvent::new("b".into()), &mut rec).unwrap();
+        assert_eq!(second, "/d/same_1.txt");
+        assert_eq!(ev.renamed_from.as_deref(), Some("h:/d/same.txt"));
+        assert!(resolve_remote_clash("/d/same.txt", "h", ConflictMode::Skip, &existing, FileEvent::new("c".into()), &mut rec).is_none());
+        let (_, ev) = resolve_remote_clash("/d/same.txt", "h", ConflictMode::Overwrite, &existing, FileEvent::new("d".into()), &mut rec).unwrap();
+        assert!(ev.replaced_existing);
+        assert_eq!(rec.skipped.len(), 1);
+        rec.finish();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn exclusions_match_by_kind() {
+        let ex = Exclusions::parse(&[
+            "/cache".to_string(),
+            "skip.log".to_string(),
+            "~/build*".to_string(),
+            "~*.TMP".to_string(),
+        ]);
+        assert!(ex.dir_excluded("cache"));
+        assert!(!ex.file_excluded("cache"));
+        assert!(ex.file_excluded("skip.log"));
+        assert!(ex.dir_excluded("build_out"));
+        assert!(ex.file_excluded("data.tmp"));
+        assert!(!ex.dir_excluded("data.tmp"));
+    }
+
+    #[test]
+    fn compare_files_returns_the_hash_only_when_identical() {
+        let dir = temp_folder("compare");
+        let (a, b, c) = (dir.join("a"), dir.join("b"), dir.join("c"));
+        fs::write(&a, vec![7u8; 200_000]).unwrap();
+        fs::write(&b, vec![7u8; 200_000]).unwrap();
+        let mut different = vec![7u8; 200_000];
+        different[150_000] = 8;
+        fs::write(&c, different).unwrap();
+        assert_eq!(compare_files(&a, &b).unwrap(), Some(compute_sha256_local(&a).unwrap()));
+        assert_eq!(compare_files(&a, &c).unwrap(), None);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn log_counts_and_records_every_outcome() {
+        let dir = temp_folder("log");
+        let (tx, rx) = mpsc::channel();
+        let mut rec = TransferLog::start(&dir, &job(), "test", tx).unwrap();
+        rec.excluded(&["/src/photos/a.tmp".to_string()], &["/src/photos/cache".to_string()]);
+        rec.copied(FileEvent::new("/src/photos/1.jpg".into()).to("host:/dst/1.jpg".into()).size(Some(5)).sha256("ab".into()));
+        rec.copied(FileEvent::new("/src/photos/2.jpg".into()).to("host:/dst/2.jpg".into()).moved());
+        rec.copied_but_source_kept(FileEvent::new("/src/photos/3.jpg".into()), "failed to delete source");
+        rec.skipped(FileEvent::new("/src/photos/4.jpg".into()), "already exists at destination");
+        rec.failed(FileEvent::new("/src/photos/5.jpg".into()), "scp failed (exit code 1)");
+        rec.finish();
+        let path = rec.log_path().unwrap();
+
+        match rx.try_recv().unwrap() {
+            WorkerMsg::Finished(s) => {
+                assert_eq!(s.copied, 3);
+                assert_eq!(s.skipped, vec!["/src/photos/4.jpg: already exists at destination".to_string()]);
+                assert_eq!(s.errors.len(), 2);
+                assert_eq!((s.excluded_files, s.excluded_dirs), (1, 1));
+                assert_eq!(s.log.as_deref(), Some(path.as_str()));
+            }
+            _ => panic!("expected Finished"),
+        }
+
+        let lines = read_lines(&path);
+        assert_eq!(lines.len(), 9);
+        assert!(lines[0].contains("\"event\":\"run_started\""));
+        assert!(lines[0].contains("\"if_file_exists\":\"rename\""));
+        assert!(lines[0].contains("\"exclusions\":[\"/cache\",\"~*.tmp\"]"));
+        assert!(lines[1].contains("\"kind\":\"folder\""));
+        assert!(lines[2].contains("\"kind\":\"file\""));
+        assert!(lines[3].contains("\"outcome\":\"copied\"") && lines[3].contains("\"size\":5") && lines[3].contains("\"sha256\":\"ab\""));
+        assert!(lines[4].contains("\"outcome\":\"moved\""));
+        assert!(lines[5].contains("\"outcome\":\"copied\"") && lines[5].contains("\"reason\":\"failed to delete source\""));
+        assert!(lines[6].contains("\"outcome\":\"skipped\""));
+        assert!(lines[7].contains("\"outcome\":\"failed\""));
+        assert!(lines[8].contains("\"status\":\"finished\"") && lines[8].contains("\"copied\":3") && lines[8].contains("\"errors\":2"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_abandoned_run_still_gets_a_last_line() {
+        let dir = temp_folder("abandoned");
+        let (tx, _rx) = mpsc::channel();
+        let rec = TransferLog::start(&dir, &job(), "test", tx).unwrap();
+        let path = rec.log_path().unwrap();
+        drop(rec);
+        let lines = read_lines(&path);
+        assert_eq!(lines.len(), 2);
+        assert!(lines[1].contains("\"status\":\"interrupted\""));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cancelling_is_recorded() {
+        let dir = temp_folder("cancel");
+        let (tx, rx) = mpsc::channel();
+        let mut rec = TransferLog::start(&dir, &job(), "test", tx).unwrap();
+        let flag = AtomicBool::new(false);
+        assert!(!rec.stop_requested(&flag));
+        flag.store(true, Ordering::SeqCst);
+        assert!(rec.stop_requested(&flag));
+        assert!(matches!(rx.try_recv().unwrap(), WorkerMsg::Cancelled(_)));
+        let lines = read_lines(&rec.log_path().unwrap());
+        assert!(lines.last().unwrap().contains("\"status\":\"cancelled\""));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_log_folder_that_cannot_be_made_is_an_error() {
+        let dir = temp_folder("blocked");
+        let blocker = dir.join("not_a_folder");
+        fs::write(&blocker, b"x").unwrap();
+        let (tx, _rx) = mpsc::channel();
+        assert!(TransferLog::start(&blocker.join("logs"), &job(), "test", tx).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
 }
